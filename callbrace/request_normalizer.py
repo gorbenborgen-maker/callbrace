@@ -1,0 +1,105 @@
+"""Request-side conversation history normalizer for OpenAI-compatible local backends.
+
+Fixes:
+- Turn-2 `tool_calls[].function.arguments` sent as JSON object instead of string (Ollama 400)
+- Missing or empty `tool_call_id` in assistant `tool_calls` and `role: "tool"` messages
+- Missing `type: "function"` on historical `tool_calls`
+- Orphaned `role: "tool"` messages with no preceding assistant tool call
+"""
+
+from __future__ import annotations
+
+import copy
+import hashlib
+import json
+from typing import Any
+
+
+def _make_call_id(seed: str, idx: int) -> str:
+    digest = hashlib.sha256(f"{seed}:{idx}".encode("utf-8")).hexdigest()[:12]
+    return f"call_{digest}"
+
+
+def normalize_messages(messages: Any) -> tuple[Any, list[str]]:
+    """Normalize chat `messages` history before forwarding upstream."""
+    if not isinstance(messages, list):
+        return messages, []
+
+    out: list[dict[str, Any]] = []
+    rules: list[str] = []
+    pending_call_ids: list[str] = []
+
+    for msg_idx, raw_msg in enumerate(messages):
+        if not isinstance(raw_msg, dict):
+            out.append(raw_msg)
+            continue
+
+        msg = copy.deepcopy(raw_msg)
+        role = msg.get("role")
+
+        if role == "assistant" and isinstance(msg.get("tool_calls"), list):
+            pending_call_ids = []
+            for tc_idx, tc in enumerate(msg["tool_calls"]):
+                if not isinstance(tc, dict):
+                    continue
+                if tc.get("type") != "function":
+                    tc["type"] = "function"
+                    rules.append("req_add_tool_call_type")
+
+                fn = tc.get("function")
+                if isinstance(fn, dict):
+                    args = fn.get("arguments")
+                    if isinstance(args, dict):
+                        fn["arguments"] = json.dumps(args, ensure_ascii=False)
+                        rules.append("req_stringify_tool_arguments")
+                    elif args is None:
+                        fn["arguments"] = "{}"
+                        rules.append("req_default_empty_arguments")
+
+                tc_id = tc.get("id")
+                if not isinstance(tc_id, str) or not tc_id.strip():
+                    fn_name = fn.get("name", "fn") if isinstance(fn, dict) else "fn"
+                    tc_id = _make_call_id(f"{msg_idx}:{fn_name}", tc_idx)
+                    tc["id"] = tc_id
+                    rules.append("req_synthesize_history_call_id")
+                pending_call_ids.append(tc_id)
+
+            out.append(msg)
+            continue
+
+        if role == "tool":
+            tc_id = msg.get("tool_call_id")
+            if not isinstance(tc_id, str) or not tc_id.strip():
+                if pending_call_ids:
+                    msg["tool_call_id"] = pending_call_ids.pop(0)
+                    rules.append("req_link_missing_tool_call_id")
+                else:
+                    # Convert orphaned tool result to user context so strict Jinja templates don't crash
+                    content = msg.get("content", "")
+                    if not isinstance(content, str):
+                        content = json.dumps(content, ensure_ascii=False)
+                    out.append(
+                        {
+                            "role": "user",
+                            "content": f"[Tool Result]\n{content}",
+                        }
+                    )
+                    rules.append("req_rescue_orphaned_tool_message")
+                    continue
+            else:
+                if tc_id in pending_call_ids:
+                    pending_call_ids.remove(tc_id)
+
+            # Ensure tool message content is a string (OpenAI spec)
+            if not isinstance(msg.get("content"), str):
+                msg["content"] = json.dumps(msg.get("content", ""), ensure_ascii=False)
+                rules.append("req_stringify_tool_content")
+
+            out.append(msg)
+            continue
+
+        # Any non-tool message clears unmatched pending calls
+        pending_call_ids = []
+        out.append(msg)
+
+    return out, list(dict.fromkeys(rules))

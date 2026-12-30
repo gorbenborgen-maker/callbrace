@@ -2,7 +2,7 @@
 
 Drop-in OpenAI-compatible repair proxy for local LLM tool calling and MCP schemas.
 
-Sit CallBrace between your coding agent (OpenCode, Cline, Claude Code, Cursor, LibreChat) and your local inference server (`Ollama`, `llama-server`, `vLLM`, `LM Studio`) to catch and repair the protocol bugs that make local agents crash, return HTTP 400/500, or leak tool calls as raw text.
+Sit CallBrace between any OpenAI-compatible agent or MCP client and your local inference server (tested with `Ollama` and `llama-server` / `llama.cpp`; compatible with any OpenAI-API backend) to catch and repair the protocol bugs that make local agents crash, return HTTP 400/500, or leak tool calls as raw text.
 
 100% local, zero telemetry, zero external LLM calls, MIT licensed.
 

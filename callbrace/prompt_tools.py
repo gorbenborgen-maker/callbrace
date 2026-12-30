@@ -64,13 +64,31 @@ def _format_tool_catalog(tools: list[dict[str, Any]]) -> str:
     return json.dumps(compact, ensure_ascii=False, separators=(",", ":"))
 
 
+def _content_to_text(content: Any) -> str:
+    """Safely convert string or OpenAI content-part list to plain text."""
+    if content is None:
+        return ""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for item in content:
+            if isinstance(item, dict) and isinstance(item.get("text"), str):
+                parts.append(item["text"])
+            elif isinstance(item, str):
+                parts.append(item)
+        if parts:
+            return "\n".join(parts)
+    return str(content)
+
+
 def _merge_consecutive_roles(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Merge consecutive messages sharing the same role so strict Jinja templates
     (e.g. Gemma 3 `Conversation roles must alternate user/assistant/...`) accept them."""
     merged: list[dict[str, Any]] = []
     for msg in messages:
         role = msg.get("role")
-        content = str(msg.get("content") or "")
+        content = _content_to_text(msg.get("content"))
         if merged and merged[-1].get("role") == role:
             prev = str(merged[-1].get("content") or "")
             merged[-1]["content"] = f"{prev}\n\n{content}".strip() if prev else content
@@ -111,7 +129,7 @@ def convert_payload_to_prompt_tools(payload: dict[str, Any]) -> dict[str, Any]:
         role = msg.get("role")
         if role == "system":
             has_system = True
-            existing = str(msg.get("content") or "")
+            existing = _content_to_text(msg.get("content"))
             flattened.append(
                 {
                     "role": "system",
@@ -138,7 +156,7 @@ def convert_payload_to_prompt_tools(payload: dict[str, Any]) -> dict[str, Any]:
                 content = json.dumps(content, ensure_ascii=False)
             flattened.append({"role": "user", "content": f"<tool_result>\n{content}\n</tool_result>"})
         else:
-            cleaned_msg = {"role": role, "content": msg.get("content") or ""}
+            cleaned_msg = {"role": role, "content": _content_to_text(msg.get("content"))}
             flattened.append(cleaned_msg)
 
     if not has_system:

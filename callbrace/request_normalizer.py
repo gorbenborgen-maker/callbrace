@@ -20,6 +20,21 @@ def _make_call_id(seed: str, idx: int) -> str:
     return f"call_{digest}"
 
 
+def _flatten_text_content_parts(content: Any) -> tuple[Any, bool]:
+    """Flatten OpenAI text-only content part arrays (`[{"type": "text", "text": "..."}]`)
+    to a plain string so local Jinja templates and prompt-tools never receive raw list reprs.
+    Leaves multimodal lists containing non-text parts (e.g. `image_url`) untouched."""
+    if not isinstance(content, list) or not content:
+        return content, False
+    texts: list[str] = []
+    for part in content:
+        if isinstance(part, dict) and part.get("type") == "text" and isinstance(part.get("text"), str):
+            texts.append(part["text"])
+        else:
+            return content, False
+    return "\n".join(texts), True
+
+
 def normalize_messages(messages: Any) -> tuple[Any, list[str]]:
     """Normalize chat `messages` history before forwarding upstream."""
     if not isinstance(messages, list):
@@ -36,6 +51,12 @@ def normalize_messages(messages: Any) -> tuple[Any, list[str]]:
 
         msg = copy.deepcopy(raw_msg)
         role = msg.get("role")
+
+        if isinstance(msg.get("content"), list):
+            flat_content, did_flatten = _flatten_text_content_parts(msg["content"])
+            if did_flatten:
+                msg["content"] = flat_content
+                rules.append("req_flatten_text_content_parts")
 
         if role == "assistant" and isinstance(msg.get("tool_calls"), list):
             pending_call_ids = []

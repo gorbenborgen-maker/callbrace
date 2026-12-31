@@ -7,7 +7,7 @@
 
 **Drop-in OpenAI / Anthropic / Responses repair proxy and multi-backend router for local LLM tool calling, MCP schemas, and Structured Outputs.**
 
-Sit CallBrace between your coding agent or chat client (tested live with **OpenCode Desktop**, **Continue** in VS Code Agent mode, and **Open WebUI**; protocol adapters included for `/v1/responses` and `/v1/messages`) and your local inference servers (tested live with **Ollama**, **`llama-server`**, and **LM Studio**; compatible with any OpenAI-style backend) to catch and repair the protocol bugs that make local agents crash, return HTTP 400/500, loop endlessly, lose KV prefix cache, or leak tool calls as raw text.
+Sit CallBrace between your coding agent or chat client (tested live with **OpenCode Desktop**, **Continue** in VS Code Agent mode, **Open WebUI**, and **Kilo Code** in VS Code; protocol adapters included for `/v1/responses` and `/v1/messages`) and your local inference servers (tested live with **Ollama**, **`llama-server`**, and **LM Studio**; compatible with any OpenAI-style backend) to catch and repair the protocol bugs that make local agents crash, return HTTP 400/500, loop endlessly, lose KV prefix cache, or leak tool calls as raw text.
 
 100% local, zero telemetry, zero external LLM calls, zero heavy dependencies (no LiteLLM), MIT licensed.
 
@@ -204,7 +204,7 @@ upstream = "http://127.0.0.1:11434"   # default fallback backend
 
 [repairs]
 smart_stream = true
-compact_tools = false                 # set true for MCP Schema Diet (-30-60% prompt tokens)
+compact_tools = false                 # set true for MCP Schema Diet (strips verbose multi-line examples/code blocks)
 loop_guard_max = 3                    # halt identical consecutive tool-call loops (0 disables)
 
 [backends.ollama]

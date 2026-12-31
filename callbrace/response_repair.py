@@ -28,6 +28,11 @@ _XML_FUNC_BODY_RE = re.compile(
     r"""<function(?:\s*=\s*|\s+name\s*=\s*["'])([A-Za-z_][A-Za-z0-9_.-]*)["']?\s*>\s*(.*?)\s*</function>""",
     re.DOTALL | re.IGNORECASE,
 )
+_XML_PARAM_EQ_RE = re.compile(
+    r"""<parameter\s*=\s*["']?([A-Za-z_][A-Za-z0-9_.-]*)["']?\s*>(.*?)</parameter>""",
+    re.DOTALL | re.IGNORECASE,
+)
+_XML_DUP_PARAM_CLOSE_RE = re.compile(r"(?:</parameter>\s*){2,}", re.IGNORECASE)
 _XML_NESTED_NAME_RE = re.compile(
     r"<(?:name|tool_name|function_name|function)>\s*([^<]+?)\s*</(?:name|tool_name|function_name|function)>",
     re.DOTALL | re.IGNORECASE,
@@ -80,6 +85,36 @@ def _match_tool_name(
     if len(close) == 1:
         return close[0], "resp_fuzzy_tool_name_typo"
     return name, None
+
+
+def _unquote_enum_value(val: str, prop_schema: dict[str, Any]) -> tuple[str, bool]:
+    """Unquote double-quoted enum/const strings such as '\"edit\"' -> 'edit'."""
+    allowed: list[Any] = []
+    if isinstance(prop_schema.get("enum"), list):
+        allowed.extend(prop_schema["enum"])
+    if "const" in prop_schema:
+        allowed.append(prop_schema["const"])
+    if not allowed or val in allowed:
+        return val, False
+
+    candidates: list[str] = []
+    s = val.strip()
+    if len(s) >= 2 and s[0] == s[-1] and s[0] in ('"', "'"):
+        candidates.append(s[1:-1])
+        try:
+            unpacked = json.loads(s)
+            if isinstance(unpacked, str):
+                candidates.append(unpacked)
+        except json.JSONDecodeError:
+            pass
+    stripped_quotes = s.strip("\"'")
+    if stripped_quotes != s:
+        candidates.append(stripped_quotes)
+
+    for cand in candidates:
+        if cand in allowed:
+            return cand, True
+    return val, False
 
 
 def _coerce_value(val: Any, prop_schema: dict[str, Any]) -> tuple[Any, bool]:
@@ -210,6 +245,7 @@ def _coerce_arguments(
     rules: list[str] = []
     coerced_any = False
     stripped_null = False
+    unquoted_enum = False
     out = dict(args)
 
     for k, v in list(out.items()):
@@ -220,6 +256,12 @@ def _coerce_arguments(
                 out.pop(k, None)
                 stripped_null = True
                 continue
+            if isinstance(v, str):
+                unq, did_unquote = _unquote_enum_value(v, prop_schema)
+                if did_unquote:
+                    out[k] = unq
+                    v = unq
+                    unquoted_enum = True
             coerced, did_change = _coerce_value(v, prop_schema)
             if did_change:
                 out[k] = coerced
@@ -227,6 +269,8 @@ def _coerce_arguments(
 
     if stripped_null:
         rules.append("resp_strip_null_optional")
+    if unquoted_enum:
+        rules.append("resp_unquote_enum")
     if coerced_any:
         rules.append("resp_coerce_arg_types")
     return out, rules
@@ -247,16 +291,31 @@ def _validate_arguments(
         )
         return errors
 
+    props = params.get("properties")
+    unknown_keys = [k for k in args if isinstance(props, dict) and k not in props]
+
     required = params.get("required")
     if isinstance(required, list):
         for req_key in required:
             if req_key not in args or args[req_key] is None:
+                hint = ""
+                if unknown_keys:
+                    close = difflib.get_close_matches(req_key, unknown_keys, n=1, cutoff=0.55)
+                    if close:
+                        hint = f" (unknown key '{close[0]}' was passed; did you mean '{req_key}'?)"
                 errors.append(
-                    f"Tool '{tool_name}' is missing required parameter '{req_key}'."
+                    f"Tool '{tool_name}' is missing required parameter '{req_key}'{hint}."
                 )
 
-    props = params.get("properties")
     if isinstance(props, dict):
+        if params.get("additionalProperties") is False:
+            for uk in unknown_keys:
+                close = difflib.get_close_matches(uk, list(props.keys()), n=1, cutoff=0.6)
+                hint = f"; did you mean '{close[0]}'?" if close else ""
+                errors.append(
+                    f"Tool '{tool_name}' does not accept unknown parameter '{uk}'{hint}."
+                )
+
         for key, val in args.items():
             if key not in props:
                 continue
@@ -433,7 +492,6 @@ def _extract_multiple_json_calls(
     return calls
 
 
-
 def _extract_mistral_args_calls(
     text: str, known_tools: dict[str, dict[str, Any]], allow_fuzzy: bool
 ) -> tuple[list[dict[str, Any]], str]:
@@ -472,6 +530,40 @@ def _extract_mistral_args_calls(
     for s, e in reversed(spans):
         remaining = remaining[:s] + remaining[e:]
     return calls, remaining.strip()
+
+
+def _parse_xml_scalar_value(raw_val: str) -> Any:
+    """Decode an XML tag value, stripping redundant outer quotes and parsing JSON objects/arrays."""
+    val = html.unescape(raw_val.strip())
+    if not val:
+        return ""
+    if val[0] in ("{", "["):
+        try:
+            return json.loads(val)
+        except json.JSONDecodeError:
+            if val[0] == "{":
+                repaired, _ = repair_json_object(val)
+                if isinstance(repaired, dict):
+                    return repaired
+    if len(val) >= 2 and val[0] == '"' and val[-1] == '"':
+        try:
+            parsed = json.loads(val)
+            if isinstance(parsed, str):
+                return parsed
+        except json.JSONDecodeError:
+            # Handle regex/backslash strings like `"\d+\.\d+"` where JSON escape is invalid
+            return val[1:-1]
+    return val
+
+
+def _extract_xml_param_eq_body(body: str) -> dict[str, Any]:
+    """Parse `<parameter=key>val</parameter>` tags, tolerating duplicate `</parameter>` closers."""
+    cleaned = _XML_DUP_PARAM_CLOSE_RE.sub("</parameter>", body)
+    args_obj: dict[str, Any] = {}
+    for pm in _XML_PARAM_EQ_RE.finditer(cleaned):
+        key = pm.group(1).strip()
+        args_obj[key] = _parse_xml_scalar_value(pm.group(2))
+    return args_obj
 
 
 def _extract_xml_function_calls(
@@ -536,13 +628,21 @@ def _extract_xml_function_calls(
         )
         spans.append((m.start(), end_pos))
 
-    # Variant B: tag-body style `<function=tool>{...}</function>` or `<function name="tool">{...}</function>`
+    # Variant B: tag-body style `<function=tool>{...}</function>` or `<function=tool><parameter=k>v</parameter></function>`
     if not calls:
         for m in _XML_FUNC_BODY_RE.finditer(text):
             raw_name = m.group(1)
             body = html.unescape(m.group(2).strip())
-            parsed, _ = repair_json_object(body)
-            if not isinstance(parsed, dict):
+            parsed_obj: dict[str, Any] | None = None
+            if "<parameter" in body.lower():
+                param_args = _extract_xml_param_eq_body(body)
+                if param_args:
+                    parsed_obj = param_args
+            if parsed_obj is None:
+                repaired, _ = repair_json_object(body)
+                if isinstance(repaired, dict):
+                    parsed_obj = repaired
+            if not isinstance(parsed_obj, dict):
                 continue
             matched_name, _ = _match_tool_name(raw_name, known_tools, allow_fuzzy)
             if known_tools and matched_name not in known_tools:
@@ -553,7 +653,7 @@ def _extract_xml_function_calls(
                     "type": "function",
                     "function": {
                         "name": matched_name,
-                        "arguments": json.dumps(parsed, ensure_ascii=False),
+                        "arguments": json.dumps(parsed_obj, ensure_ascii=False),
                     },
                 }
             )
@@ -569,37 +669,20 @@ def _extract_xml_function_calls(
     return calls, remaining
 
 
-def _parse_xml_scalar_value(raw_val: str) -> Any:
-    """Decode an XML tag value, stripping redundant outer quotes and parsing JSON objects/arrays."""
-    val = html.unescape(raw_val.strip())
-    if not val:
-        return ""
-    if val[0] in ("{", "["):
-        try:
-            return json.loads(val)
-        except json.JSONDecodeError:
-            if val[0] == "{":
-                repaired, _ = repair_json_object(val)
-                if isinstance(repaired, dict):
-                    return repaired
-    if len(val) >= 2 and val[0] == '"' and val[-1] == '"':
-        try:
-            parsed = json.loads(val)
-            if isinstance(parsed, str):
-                return parsed
-        except json.JSONDecodeError:
-            # Handle regex/backslash strings like `"\d+\.\d+"` where JSON escape is invalid
-            return val[1:-1]
-    return val
-
-
 def _extract_xml_nested_tool_call(
     block: str, known_tools: dict[str, dict[str, Any]], allow_fuzzy: bool
 ) -> list[dict[str, Any]]:
     """Extract nested XML inside `<tool_call>` such as
-    `<name>read_file</name><arguments><path>server.py</path></arguments>`."""
+    `<name>read_file</name><arguments><path>server.py</path></arguments>`
+    or `<function=read_file><parameter=path>server.py</parameter></function>`."""
     if "<" not in block:
         return []
+
+    if "<function" in block.lower():
+        fn_calls, _ = _extract_xml_function_calls(block, known_tools, allow_fuzzy)
+        if fn_calls:
+            return fn_calls
+
     name_m = _XML_NESTED_NAME_RE.search(block)
     if not name_m:
         return []
@@ -618,6 +701,8 @@ def _extract_xml_nested_tool_call(
             repaired, _ = repair_json_object(args_body)
             if isinstance(repaired, dict) and not args_body.startswith("<"):
                 args_obj = repaired
+            elif "<parameter" in args_body.lower():
+                args_obj = _extract_xml_param_eq_body(args_body)
             else:
                 for child_m in _XML_CHILD_TAG_RE.finditer(args_body):
                     key = child_m.group(1).strip()
@@ -625,10 +710,13 @@ def _extract_xml_nested_tool_call(
     else:
         # Fallback: sibling parameter tags directly inside <tool_call> alongside <name>
         remainder = _XML_NESTED_NAME_RE.sub("", block, count=1)
-        for child_m in _XML_CHILD_TAG_RE.finditer(remainder):
-            key = child_m.group(1).strip()
-            if key.lower() not in ("name", "tool_name", "function_name", "function"):
-                args_obj[key] = _parse_xml_scalar_value(child_m.group(2))
+        if "<parameter" in remainder.lower():
+            args_obj = _extract_xml_param_eq_body(remainder)
+        else:
+            for child_m in _XML_CHILD_TAG_RE.finditer(remainder):
+                key = child_m.group(1).strip()
+                if key.lower() not in ("name", "tool_name", "function_name", "function"):
+                    args_obj[key] = _parse_xml_scalar_value(child_m.group(2))
 
     return [
         {
@@ -640,6 +728,21 @@ def _extract_xml_nested_tool_call(
             },
         }
     ]
+
+
+def _apply_think_firewall(text: str) -> str:
+    """Strict `</think>` one-way gate (fixes lmstudio-bug-tracker#1592).
+
+    Never scan inside `<think>...</think>` or an unclosed `<think>` block for inline tool calls.
+    """
+    low = text.lower()
+    if "</think>" in low:
+        idx = low.rfind("</think>")
+        return text[idx + len("</think>") :].strip()
+    if "<think>" in low:
+        idx = low.find("<think>")
+        return text[:idx].strip()
+    return text
 
 
 def _extract_inline_tool_calls(
@@ -656,11 +759,11 @@ def _extract_inline_tool_calls(
     rules: list[str] = []
     cleaned = text
 
-    # Strip <think>...</think> blocks before scanning `content`
-    if source_tag == "content" and "<think>" in cleaned.lower():
-        without_think = _THINK_TAG_RE.sub("", cleaned).strip()
-        if without_think:
-            cleaned = without_think
+    # Strict `</think>` one-way firewall on `content` so thoughts are never parsed as tool calls
+    if source_tag == "content" and ("<think>" in cleaned.lower() or "</think>" in cleaned.lower()):
+        cleaned = _apply_think_firewall(cleaned)
+        if not cleaned:
+            return [], text, []
 
     # Detect and strip Phi-4 `<|tool_call|>` special tokens
     has_phi_token = bool(_PHI_TOOL_TOKEN_RE.search(cleaned))
@@ -796,6 +899,7 @@ def repair_chat_response(
     if not isinstance(message, dict):
         return body, rules, validation_errors
 
+    orig_finish_reason = choice.get("finish_reason")
     tool_calls = message.get("tool_calls")
 
     # Step 1: If no structured tool_calls, check for leaked calls in content / reasoning / reasoning_content
@@ -820,10 +924,28 @@ def repair_chat_response(
     if not isinstance(tool_calls, list) or not tool_calls:
         return body, list(dict.fromkeys(rules)), validation_errors
 
-    # Step 2: Repair every tool call in place
+    # Step 2: Repair every tool call in place (fail-closed on null/empty tool names)
     seen_ids: set[str] = set()
+    kept_calls: list[dict[str, Any]] = []
+    dropped_null_name = False
+
     for tc in tool_calls:
         if not isinstance(tc, dict):
+            continue
+
+        fn = tc.get("function")
+        if not isinstance(fn, dict):
+            validation_errors.append("Malformed tool call: missing 'function' object.")
+            dropped_null_name = True
+            continue
+
+        raw_name_val = fn.get("name")
+        raw_name = str(raw_name_val).strip() if raw_name_val is not None else ""
+        if not raw_name or raw_name.lower() in ("null", "none"):
+            validation_errors.append(
+                f"Malformed tool call: missing or null tool name ({raw_name_val!r})."
+            )
+            dropped_null_name = True
             continue
 
         tc_id = tc.get("id")
@@ -836,12 +958,6 @@ def repair_chat_response(
             tc["type"] = "function"
             rules.append("resp_set_function_type")
 
-        fn = tc.get("function")
-        if not isinstance(fn, dict):
-            validation_errors.append("Malformed tool call: missing 'function' object.")
-            continue
-
-        raw_name = str(fn.get("name", "")).strip()
         matched_name, name_rule = _match_tool_name(raw_name, known_tools, fuzzy_tool_names)
         if name_rule:
             fn["name"] = matched_name
@@ -851,6 +967,7 @@ def repair_chat_response(
             validation_errors.append(
                 f"Unknown tool '{raw_name}'. Available tools: {sorted(known_tools.keys())}."
             )
+            kept_calls.append(tc)
             continue
 
         raw_args = fn.get("arguments")
@@ -861,6 +978,7 @@ def repair_chat_response(
             validation_errors.append(
                 f"Tool '{matched_name}' arguments could not be parsed as a JSON object: {str(raw_args)[:160]!r}."
             )
+            kept_calls.append(tc)
             continue
 
         fn_schema = known_tools.get(matched_name)
@@ -884,7 +1002,23 @@ def repair_chat_response(
                 _validate_arguments(matched_name, parsed_args, fn_schema)
             )
 
-    if choice.get("finish_reason") != "tool_calls":
+        kept_calls.append(tc)
+
+    if dropped_null_name:
+        rules.append("resp_drop_null_tool_name")
+        if kept_calls:
+            message["tool_calls"] = kept_calls
+        else:
+            message.pop("tool_calls", None)
+
+    # Guard truncated tool calls when upstream hit max_tokens (finish_reason == "length")
+    if orig_finish_reason == "length" and validation_errors:
+        rules.append("resp_truncated_tool_call")
+        validation_errors.append(
+            "Tool call was truncated due to max_tokens (finish_reason='length'); "
+            "emit a shorter complete tool call or increase max_tokens."
+        )
+    elif message.get("tool_calls") and choice.get("finish_reason") != "tool_calls":
         choice["finish_reason"] = "tool_calls"
         rules.append("resp_fix_finish_reason")
 

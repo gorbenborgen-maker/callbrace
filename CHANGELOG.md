@@ -2,6 +2,25 @@
 
 All notable changes to CallBrace are documented in this file.
 
+## [2.2.0] - 2026-12-31
+
+Install directly from PyPI: `pip install callbrace` (or `uvx callbrace serve`)
+
+### Added
+- **OpenAI Responses API Adapter (`POST /v1/responses`):** Zero-dependency translator targeting Codex CLI and OpenAI Agents SDK wire formats (protocol-tested via unit & live HTTP tests on Ollama `gemma3:12b`; live Codex CLI workspace verification in progress) (`instructions`, `input`, `function_call`, `function_call_output`, `tools`, `text.format`) through CallBrace's full repair pipeline with both JSON and Responses SSE lifecycle streaming.
+- **Anthropic Messages API Adapter (`POST /v1/messages`):** Zero-LiteLLM native translator targeting Claude Code and Anthropic SDK wire formats (includes `POST /v1/messages/count_tokens`; protocol-tested via unit & live HTTP tests on Ollama `gemma3:12b`; live Claude Code workspace verification in progress) with stateful SSE (`message_start` -> `content_block_start` -> `content_block_delta` -> `content_block_stop` -> `message_delta` -> `message_stop`) and automatic re-roling of embedded `role: "system"` reminders inside `messages[]` to `user` to preserve Ollama KV prefix-cache reuse (`ollama/ollama#18431`).
+- **`reasoning_content` Round-Trip LRU Cache & `</think>` Firewall:** Caches `reasoning_content` keyed by `tool_call.id` and automatically re-injects it on Turn 2+ when clients (Open WebUI, OpenCode) strip it from assistant history; enforces a strict one-way `</think>` gate so inline extraction never scans inside `<think>...</think>` or unclosed `<think>` blocks.
+- **Streaming `delta.tool_calls[].index` Re-Indexer & Stream Abort Guard:** Re-indexes parallel streaming tool-call chunks sequentially (`0, 1, 2...`) to fix Ollama's duplicate `index: 0` overwrite bug (`ollama/ollama#15457`, `#16212`), and synthesizes a clean terminal chunk + `data: [DONE]` if an upstream stream closes prematurely.
+- **KV-Cache Stability & Prefix Cache-Diff in Web Inspector:** Deterministically sorts JSON keys in sanitized tool schemas (`canonicalize_tools = true`), tracks per-model prefix stability (`X-CallBrace-Prefix-Cache: hit|miss|cold`), and highlights system/tool prefix invalidations in `/_callbrace/ui` and `--trace`.
+- **Loop Circuit Breaker (`--loop-guard N` / `loop_guard_max = 3`):** Detects N identical consecutive `(tool_name, args)` calls across agent turns, halts the loop with clear stop guidance, sets `X-CallBrace-Loop-Detected: true`, and displays a red `LOOP` banner in Web Inspector (`0` to disable).
+- **MCP Schema Diet (`--compact-tools` / `compact_tools = true`):** Optional description compressor that strips verbose multi-line examples/code blocks from MCP tool & parameter descriptions to shrink verbose MCP tool schemas without altering parameter names, types, or `required` keys.
+- **Argument, Schema & Truncated-Call Guards:** Strips `maxLength`/`minLength > 2000` (prevents `llama.cpp#25923` GBNF crashes), strips `strict: true` by default for Ollama/`llama.cpp` while auto-preserving it on `vllm` backends (`--no-strip-strict` to keep everywhere), auto-sets `parallel_tool_calls: false` on forced single-function `tool_choice`, supports duplicate `</parameter>` XML tags, unquotes double-quoted `enum`/`const` strings, drops fail-closed `null`/empty tool names, guards truncated `finish_reason == "length"` tool calls, and adds fuzzy `did you mean '...'?` key suggestions on validation errors.
+
+- **Verified Live Client — Kilo Code (VS Code) & Updated Web Inspector Screenshot:** End-to-end verified with `gemma3:12b` on Windows 11 + Ollama (tool schema sanitization, `Glob` execution, `KV: HIT` prefix reuse, and `smart_stream` live prose passthrough); refreshed `docs/inspector_ui.png` with live `v2.2.0` traces.
+
+### Fixed
+- **PyPI README Images & Links:** Converted relative `docs/assets/*.png`, `docs/inspector_ui.png`, and repository links in `README.md` to absolute `raw.githubusercontent.com` / `github.com` URLs so PyPI renders all charts and links cleanly.
+
 ## [2.1.0] - 2026-12-31
 
 Install directly from PyPI: `pip install callbrace` (or `uvx callbrace serve`)

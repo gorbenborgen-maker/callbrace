@@ -1,7 +1,15 @@
-﻿__pycache__/
+__pycache__/
 *.py[cod]
+*$py.class
 *.egg-info/
+.eggs/
 dist/
 build/
-bench_out/
 .venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+bench_out/
+.DS_Store
+Thumbs.db

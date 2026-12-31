@@ -18,10 +18,17 @@ from rich.text import Text
 from . import __version__
 
 _SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----"), "[REDACTED_PRIVATE_KEY]"),
     (re.compile(r"Bearer\s+[A-Za-z0-9._\-]{8,}", re.IGNORECASE), "Bearer [REDACTED]"),
     (re.compile(r"\bsk-[A-Za-z0-9_\-]{12,}\b"), "sk-[REDACTED]"),
+    (re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b"), "github_pat_[REDACTED]"),
     (re.compile(r"\bgh[pousr]_[A-Za-z0-9]{16,}\b"), "gh_[REDACTED]"),
-    (re.compile(r'("?(?:api[_-]?key|authorization|token|secret|password)"?\s*[:=]\s*"?)[^"\s,}]+', re.IGNORECASE), r"\1[REDACTED]"),
+    (re.compile(r"\bAIza[0-9A-Za-z\-_]{30,45}\b"), "AIza[REDACTED]"),
+    (re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"), "AWS_[REDACTED]"),
+    (re.compile(r"\bxox[baprs]-[A-Za-z0-9\-]{10,}\b"), "xox-[REDACTED]"),
+    (re.compile(r"\beyJ[A-Za-z0-9_\-]{10,}\.eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\b"), "[REDACTED_JWT]"),
+    (re.compile(r"((?:postgres|postgresql|mysql|mongodb|mongodb\+srv|redis)://[^:/\s]+:)[^@\s]+(@)", re.IGNORECASE), r"\1[REDACTED]\2"),
+    (re.compile(r'("?(?:api[_-]?key|x-api-key|authorization|token|secret|password)"?\s*[:=]\s*"?)[^"\s,}]+', re.IGNORECASE), r"\1[REDACTED]"),
 )
 
 
@@ -112,9 +119,15 @@ class TraceEntry:
     prompt_tokens_estimated: bool = False
     context_limit: int | None = None
     context_warning: str | None = None
+    prefix_cache_status: str | None = None  # "hit", "miss", "cold"
+    prefix_cache_diff: str | None = None
+    loop_warning: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        d = asdict(self)
+        d["raw_preview"] = redact_secrets(self.raw_preview)
+        d["repaired_preview"] = redact_secrets(self.repaired_preview)
+        return d
 
     def to_sanitized_export(self) -> dict[str, Any]:
         """Return a redacted, GitHub-Issue-ready JSON dict for bug reports."""
@@ -135,6 +148,9 @@ class TraceEntry:
             "prompt_tokens_estimated": self.prompt_tokens_estimated,
             "context_limit": self.context_limit,
             "context_warning": self.context_warning,
+            "prefix_cache_status": self.prefix_cache_status,
+            "prefix_cache_diff": self.prefix_cache_diff,
+            "loop_warning": self.loop_warning,
             "rules": list(self.rules),
             "retried": self.retried,
             "retry_succeeded": self.retry_succeeded,
@@ -238,6 +254,9 @@ def build_trace_entry(
     prompt_tokens_estimated: bool = False,
     context_limit: int | None = None,
     context_warning: str | None = None,
+    prefix_cache_status: str | None = None,
+    prefix_cache_diff: str | None = None,
+    loop_warning: str | None = None,
 ) -> TraceEntry:
     now = time.time()
     if status_code >= 400:
@@ -272,6 +291,9 @@ def build_trace_entry(
         prompt_tokens_estimated=prompt_tokens_estimated,
         context_limit=context_limit,
         context_warning=context_warning,
+        prefix_cache_status=prefix_cache_status,
+        prefix_cache_diff=prefix_cache_diff,
+        loop_warning=loop_warning,
     )
 
 
@@ -289,12 +311,19 @@ def print_rich_trace(entry: TraceEntry, console: Console | None = None) -> None:
     if entry.prompt_tokens is not None:
         prefix = "~" if entry.prompt_tokens_estimated else ""
         tok_part = f" | {prefix}{entry.prompt_tokens} prompt tok"
+    kv_part = f" | KV:{entry.prefix_cache_status.upper()}" if entry.prefix_cache_status else ""
     title = (
         f"[bold]{entry.id}[/bold] [{border}]{entry.outcome.upper()}[/{border}] "
-        f"{entry.model} -> {entry.backend} | HTTP {entry.status_code} | {entry.latency_ms}ms{tok_part}"
+        f"{entry.model} -> {entry.backend} | HTTP {entry.status_code} | {entry.latency_ms}ms{tok_part}{kv_part}"
     )
 
     body = Text()
+    if entry.loop_warning:
+        body.append("Loop Guard: ", style="bold red")
+        body.append(entry.loop_warning + "\n", style="red")
+    if entry.prefix_cache_diff:
+        body.append("KV Cache Miss: ", style="bold yellow")
+        body.append(entry.prefix_cache_diff + "\n", style="yellow")
     if entry.context_warning:
         body.append("Warning: ", style="bold yellow")
         body.append(entry.context_warning + "\n", style="yellow")

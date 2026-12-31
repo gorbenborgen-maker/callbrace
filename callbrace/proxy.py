@@ -1,12 +1,16 @@
-"""FastAPI OpenAI-compatible repair proxy for local LLM tool calling, MCP, and Structured Outputs."""
+"""FastAPI OpenAI/Anthropic/Responses repair proxy for local LLM tool calling, MCP, and Structured Outputs."""
 
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import logging
 import os
+import threading
 import time
+import uuid
+from collections import OrderedDict
 from contextlib import asynccontextmanager
 from typing import Any
 
@@ -16,6 +20,11 @@ from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 from rich.console import Console
 
 from . import __version__
+from .anthropic_adapter import (
+    anthropic_request_to_chat,
+    anthropic_to_sse_chunks,
+    chat_response_to_anthropic,
+)
 from .config import ProxyConfig, ResolvedRoute, load_config_from_toml
 from .inspector_ui import render_inspector_html
 from .prompt_tools import (
@@ -26,8 +35,13 @@ from .prompt_tools import (
 )
 from .request_normalizer import normalize_messages
 from .response_repair import repair_chat_response
+from .responses_adapter import (
+    chat_response_to_responses,
+    responses_request_to_chat,
+    responses_to_sse_chunks,
+)
 from .schema_sanitizer import sanitize_tools
-from .sse import completion_to_sse_chunks
+from .sse import StreamToolCallReindexer, completion_to_sse_chunks, guard_sse_line_stream
 from .stats import RepairStats
 from .structured_outputs import (
     has_json_response_format,
@@ -66,6 +80,223 @@ def _install_quiet_access_filter() -> None:
     access_logger = logging.getLogger("uvicorn.access")
     if not any(isinstance(f, _QuietInternalAccessFilter) for f in access_logger.filters):
         access_logger.addFilter(_QuietInternalAccessFilter())
+
+
+class _ReasoningCache:
+    """Thread-safe LRU cache mapping `(session_key, tool_call.id) -> reasoning_content`.
+
+    Scopes entries to the conversation prefix (system + first user message hash) so
+    deterministic backend IDs like `call_0` never collide or leak reasoning across
+    unrelated sessions (open-webui#23175, opencode#24722).
+    """
+
+    def __init__(self, maxsize: int = 512) -> None:
+        self._lock = threading.Lock()
+        self._maxsize = max(1, maxsize)
+        self._data: OrderedDict[tuple[str, str], str] = OrderedDict()
+
+    @staticmethod
+    def session_key(messages: Any) -> str:
+        if not isinstance(messages, list):
+            return "default"
+        anchor: list[Any] = []
+        for m in messages:
+            if not isinstance(m, dict):
+                continue
+            role = m.get("role")
+            if role == "system":
+                anchor.append(("system", m.get("content", "")))
+            elif role == "user":
+                anchor.append(("user", m.get("content", "")))
+                break
+        raw = json.dumps(anchor, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+
+    def remember_from_response(
+        self,
+        resp_json: dict[str, Any] | None,
+        messages: Any = None,
+    ) -> None:
+        if not isinstance(resp_json, dict):
+            return
+        choices = resp_json.get("choices") or []
+        if not choices or not isinstance(choices[0], dict):
+            return
+        msg = choices[0].get("message")
+        if not isinstance(msg, dict):
+            return
+        reasoning = msg.get("reasoning_content") or msg.get("reasoning")
+        if not isinstance(reasoning, str) or not reasoning.strip():
+            return
+        tcs = msg.get("tool_calls") or []
+        if not isinstance(tcs, list) or not tcs:
+            return
+        skey = self.session_key(messages)
+        with self._lock:
+            for tc in tcs:
+                if isinstance(tc, dict) and isinstance(tc.get("id"), str) and tc["id"].strip():
+                    key = (skey, tc["id"].strip())
+                    self._data[key] = reasoning
+                    self._data.move_to_end(key)
+                    while len(self._data) > self._maxsize:
+                        self._data.popitem(last=False)
+
+    def reinject_into_messages(self, messages: Any) -> bool:
+        if not isinstance(messages, list):
+            return False
+        skey = self.session_key(messages)
+        reinjected = False
+        with self._lock:
+            for msg in messages:
+                if not isinstance(msg, dict) or msg.get("role") != "assistant":
+                    continue
+                if msg.get("reasoning_content") or msg.get("reasoning"):
+                    continue
+                tcs = msg.get("tool_calls")
+                if not isinstance(tcs, list) or not tcs:
+                    continue
+                for tc in tcs:
+                    if isinstance(tc, dict) and isinstance(tc.get("id"), str):
+                        key = (skey, tc["id"].strip())
+                        cached = self._data.get(key)
+                        if cached:
+                            msg["reasoning_content"] = cached
+                            self._data.move_to_end(key)
+                            reinjected = True
+                            break
+        return reinjected
+
+
+class _PrefixCacheTracker:
+    """Proxy-side heuristic tracking KV-cache prefix stability (system prompt + tool schemas).
+
+    Keeps a small per-model LRU set of recent prefixes (`max_slots=4`) so two concurrent
+    clients hitting the same model do not cause false KV:MISS ping-pong.
+    """
+
+    def __init__(self, max_slots: int = 4) -> None:
+        self._lock = threading.Lock()
+        self._max_slots = max(1, max_slots)
+        self._recent: dict[str, OrderedDict[tuple[str, str], None]] = {}
+
+    @staticmethod
+    def _hash_obj(obj: Any) -> str:
+        raw = json.dumps(obj, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+
+    def check(self, cache_key: str, payload: dict[str, Any]) -> tuple[str, str | None]:
+        messages = payload.get("messages") if isinstance(payload.get("messages"), list) else []
+        sys_msgs = [
+            m.get("content", "")
+            for m in messages
+            if isinstance(m, dict) and m.get("role") == "system"
+        ]
+        sys_hash = self._hash_obj(sys_msgs)
+        tools_hash = self._hash_obj(payload.get("tools") or [])
+        pair = (sys_hash, tools_hash)
+
+        with self._lock:
+            slots = self._recent.get(cache_key)
+            if slots is None:
+                slots = OrderedDict()
+                slots[pair] = None
+                self._recent[cache_key] = slots
+                return "cold", None
+
+            if pair in slots:
+                slots.move_to_end(pair)
+                return "hit", None
+
+            prev_sys, prev_tools = next(reversed(slots))
+            slots[pair] = None
+            while len(slots) > self._max_slots:
+                slots.popitem(last=False)
+
+        sys_changed = prev_sys != sys_hash
+        tools_changed = prev_tools != tools_hash
+
+        if sys_changed and tools_changed:
+            return "miss", "System prompt and tool schemas changed since previous request"
+        if tools_changed:
+            return "miss", "Tool schemas changed since previous request (KV prefix invalidated)"
+        return "miss", "System prompt changed since previous request (KV prefix invalidated)"
+
+
+def _canonical_call_signature(tool_calls: Any) -> tuple[tuple[str, str], ...]:
+    """Return a deterministic sorted signature of `(name, canonical_args_json)` for loop detection."""
+    if not isinstance(tool_calls, list) or not tool_calls:
+        return ()
+    sig: list[tuple[str, str]] = []
+    for tc in tool_calls:
+        if not isinstance(tc, dict):
+            continue
+        fn = tc.get("function")
+        if not isinstance(fn, dict):
+            continue
+        name = str(fn.get("name") or "").strip()
+        raw_args = fn.get("arguments", "{}")
+        if isinstance(raw_args, str):
+            try:
+                parsed = json.loads(raw_args)
+                norm_args = json.dumps(parsed, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+            except json.JSONDecodeError:
+                norm_args = raw_args.strip()
+        else:
+            norm_args = json.dumps(raw_args, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+        sig.append((name, norm_args))
+    return tuple(sorted(sig))
+
+
+def _check_and_break_loop(
+    messages: Any,
+    resp_json: dict[str, Any] | None,
+    loop_guard_max: int,
+) -> str | None:
+    """Detect N identical consecutive `(tool_name, args)` calls and break the loop cleanly."""
+    if loop_guard_max <= 0 or not isinstance(resp_json, dict) or not isinstance(messages, list):
+        return None
+    choices = resp_json.get("choices") or []
+    if not choices or not isinstance(choices[0], dict):
+        return None
+    msg = choices[0].get("message")
+    if not isinstance(msg, dict):
+        return None
+    tcs = msg.get("tool_calls")
+    current_sig = _canonical_call_signature(tcs)
+    if not current_sig:
+        return None
+
+    streak = 0
+    for hist in reversed(messages):
+        if not isinstance(hist, dict):
+            continue
+        role = hist.get("role")
+        if role == "tool":
+            continue
+        if role == "assistant" and hist.get("tool_calls"):
+            hist_sig = _canonical_call_signature(hist.get("tool_calls"))
+            if hist_sig == current_sig:
+                streak += 1
+                continue
+        break
+
+    total_attempts = streak + 1
+    if total_attempts < loop_guard_max:
+        return None
+
+    names = ", ".join(sorted({name for name, _ in current_sig if name}))
+    warning = (
+        f"Loop detected: tool '{names}' called {total_attempts} times consecutively "
+        f"with identical arguments (threshold: {loop_guard_max})."
+    )
+    msg.pop("tool_calls", None)
+    msg["content"] = (
+        f"[CallBrace Loop Guard] Stopped repeated identical call to '{names}' "
+        f"({total_attempts} consecutive identical attempts). "
+        "Inspect the previous tool output and try a different approach or ask the user."
+    )
+    choices[0]["finish_reason"] = "stop"
+    return warning
 
 
 _UPSTREAM_TOOL_PARSE_MARKERS = (
@@ -210,14 +441,19 @@ def _build_retry_payload(
     messages = list(retry_payload.get("messages") or [])
 
     choices = failed_response.get("choices") or []
-    if choices and isinstance(choices[0], dict) and isinstance(choices[0].get("message"), dict):
-        failed_msg = choices[0]["message"]
-        messages.append(
-            {
-                "role": "assistant",
-                "content": _summarize_failed_calls(failed_msg, used_prompt_tools),
-            }
-        )
+    if choices and isinstance(choices[0], dict):
+        if choices[0].get("finish_reason") == "length":
+            curr_max = retry_payload.get("max_tokens")
+            if isinstance(curr_max, int) and curr_max > 0:
+                retry_payload["max_tokens"] = min(max(curr_max * 2, 2048), 4096)
+        if isinstance(choices[0].get("message"), dict):
+            failed_msg = choices[0]["message"]
+            messages.append(
+                {
+                    "role": "assistant",
+                    "content": _summarize_failed_calls(failed_msg, used_prompt_tools),
+                }
+            )
 
     err_lines = "\n".join(f"- {e}" for e in validation_errors[:5])
     if used_prompt_tools:
@@ -324,7 +560,11 @@ def _build_empty_response_retry_payload(
 
 
 def _assemble_sse_events(events: list[dict[str, Any]], fallback_model: str) -> dict[str, Any]:
-    """Reassemble buffered OpenAI SSE JSON chunks into a standard chat.completion dict."""
+    """Reassemble buffered OpenAI SSE JSON chunks into a standard chat.completion dict.
+
+    Uses `StreamToolCallReindexer` so parallel tool calls that Ollama emits with
+    duplicate `index: 0` are cleanly separated into distinct slots `0, 1, 2...`.
+    """
     comp_id = "chatcmpl-callbrace-stream"
     model = fallback_model
     created = int(time.time())
@@ -333,6 +573,7 @@ def _assemble_sse_events(events: list[dict[str, Any]], fallback_model: str) -> d
     finish_reason: str | None = None
     usage: dict[str, Any] | None = None
     tc_acc: dict[int, dict[str, Any]] = {}
+    reindexer = StreamToolCallReindexer()
 
     for ev in events:
         if ev.get("id"):
@@ -361,7 +602,7 @@ def _assemble_sse_events(events: list[dict[str, Any]], fallback_model: str) -> d
         for tc in delta.get("tool_calls") or []:
             if not isinstance(tc, dict):
                 continue
-            idx = int(tc.get("index", 0))
+            idx = reindexer.assign_index(tc)
             slot = tc_acc.setdefault(
                 idx,
                 {"id": f"call_{idx}", "type": "function", "function": {"name": "", "arguments": ""}},
@@ -410,10 +651,19 @@ def create_app(
     cfg = config or ProxyConfig()
     stats = RepairStats()
     traces = TraceStore(maxlen=cfg.trace_history_size)
+    reasoning_cache = _ReasoningCache(maxsize=512)
+    prefix_tracker = _PrefixCacheTracker()
     trace_console = Console() if cfg.trace else None
     prompt_tools_models: set[str] = set()
-    reload_state: dict[str, float | None] = {
-        "mtime": os.path.getmtime(cfg.config_path) if cfg.config_path and os.path.isfile(cfg.config_path) else None
+    def _file_sig(path: str) -> tuple[int, int] | None:
+        try:
+            st = os.stat(path)
+            return (st.st_mtime_ns, st.st_size)
+        except OSError:
+            return None
+
+    reload_state: dict[str, tuple[int, int] | None] = {
+        "sig": _file_sig(cfg.config_path) if cfg.config_path else None
     }
 
     def _make_client(base_url: str, timeout: float) -> httpx.AsyncClient:
@@ -444,22 +694,20 @@ def create_app(
     def _maybe_hot_reload(app: FastAPI) -> bool:
         if not cfg.config_path:
             return False
-        try:
-            mtime = os.path.getmtime(cfg.config_path)
-        except OSError:
+        sig = _file_sig(cfg.config_path)
+        if sig is None:
             return False
-        if reload_state["mtime"] is not None and mtime <= reload_state["mtime"]:
+        if reload_state["sig"] is not None and sig == reload_state["sig"]:
             return False
         try:
             updated = load_config_from_toml(cfg.config_path)
             cfg.apply_hot_reload(updated)
-            reload_state["mtime"] = mtime
+            reload_state["sig"] = sig
             _sync_clients(app)
             logger.info("Hot-reloaded config from %s", cfg.config_path)
             return True
         except Exception as exc:
             logger.warning("Skipping hot-reload of %s due to parse error: %s", cfg.config_path, exc)
-            reload_state["mtime"] = mtime
             return False
 
     @asynccontextmanager
@@ -487,7 +735,7 @@ def create_app(
     app = FastAPI(
         title="CallBrace",
         version=__version__,
-        description="Drop-in OpenAI-compatible repair proxy for local LLM tool calling and MCP.",
+        description="Drop-in OpenAI/Anthropic/Responses repair proxy for local LLM tool calling and MCP.",
         lifespan=lifespan,
     )
 
@@ -497,156 +745,41 @@ def create_app(
         if cfg.trace and trace_console is not None:
             print_rich_trace(entry, trace_console)
 
-    @app.get("/_callbrace/health")
-    async def health() -> dict[str, Any]:
-        return {
-            "status": "ok",
-            "version": __version__,
-            "upstream": cfg.normalized_upstream,
-            "backends": {k: v.normalized_url for k, v in cfg.backends.items()},
-        }
-
-    @app.get("/_callbrace/stats")
-    async def get_stats() -> dict[str, Any]:
-        return stats.snapshot()
-
-    @app.get("/_callbrace/routes")
-    async def get_routes(request: Request) -> dict[str, Any]:
-        _maybe_hot_reload(request.app)
-        return {
-            "default_upstream": cfg.normalized_upstream,
-            "hot_reload_path": cfg.config_path,
-            "backends": {
-                name: {
-                    "url": target.normalized_url,
-                    "strip_prefix": target.strip_prefix,
-                    "has_api_key": bool(target.api_key),
-                }
-                for name, target in cfg.backends.items()
-            },
-            "model_overrides": [
-                {
-                    "pattern": ov.pattern,
-                    "backend": ov.backend,
-                    "prompt_tools": ov.prompt_tools,
-                    "max_retries": ov.max_retries,
-                    "unstream_tools": ov.unstream_tools,
-                    "smart_stream": ov.smart_stream,
-                }
-                for ov in cfg.model_overrides
-            ],
-        }
-
-    @app.get("/_callbrace/traces")
-    async def get_traces(
-        limit: int = Query(default=50, ge=1, le=500),
-        model: str | None = Query(default=None),
-        repaired_only: bool = Query(default=False),
-    ) -> dict[str, Any]:
-        return {
-            "traces": traces.list_recent(limit=limit, model=model, repaired_only=repaired_only)
-        }
-
-    @app.get("/_callbrace/traces/{trace_id}/export")
-    async def export_trace(trace_id: str) -> Response:
-        entry = traces.get(trace_id)
-        if entry is None:
-            return JSONResponse(
-                status_code=404,
-                content={"error": {"message": f"Trace '{trace_id}' not found"}},
-            )
-        return JSONResponse(content=entry.to_sanitized_export(), status_code=200)
-
-    @app.delete("/_callbrace/traces")
-    async def clear_traces() -> dict[str, str]:
-        traces.clear()
-        return {"status": "cleared"}
-
-    @app.get("/_callbrace/ui", response_class=HTMLResponse)
-    async def inspector_ui() -> HTMLResponse:
-        return HTMLResponse(content=render_inspector_html(), status_code=200)
-
-    @app.get("/favicon.ico", include_in_schema=False)
-    async def favicon() -> Response:
-        return Response(status_code=204)
-
-    @app.get("/v1/models")
-    async def list_models(request: Request) -> Response:
-        _maybe_hot_reload(request.app)
-        clients: dict[str, httpx.AsyncClient] = request.app.state.clients
-        if not cfg.backends:
-            headers = {}
-            if "authorization" in request.headers:
-                headers["authorization"] = request.headers["authorization"]
-            elif cfg.api_key:
-                headers["authorization"] = f"Bearer {cfg.api_key}"
-            try:
-                resp = await clients["default"].get("/v1/models", headers=headers)
-                return Response(
-                    content=resp.content,
-                    status_code=resp.status_code,
-                    media_type=resp.headers.get("content-type", "application/json"),
-                )
-            except httpx.HTTPError as exc:
-                return JSONResponse(
-                    status_code=502,
-                    content={"error": {"message": f"Upstream error: {exc}", "type": "upstream_error"}},
-                )
-
-        aggregated: list[dict[str, Any]] = []
-        for name, target in cfg.backends.items():
-            cli = clients.get(name)
-            if cli is None:
-                continue
-            headers = {"authorization": f"Bearer {target.api_key}"} if target.api_key else {}
-            try:
-                resp = await cli.get("/v1/models", headers=headers, timeout=5.0)
-                if resp.status_code == 200:
-                    data = resp.json()
-                    for item in data.get("data", []):
-                        if isinstance(item, dict) and item.get("id"):
-                            entry = copy.deepcopy(item)
-                            entry["id"] = f"{name}/{item['id']}" if target.strip_prefix else str(item["id"])
-                            entry["owned_by"] = entry.get("owned_by") or name
-                            aggregated.append(entry)
-            except Exception as exc:
-                logger.debug("Skipping unreachable backend '%s' during /v1/models: %s", name, exc)
-
-        return JSONResponse(content={"object": "list", "data": aggregated}, status_code=200)
-
-    @app.post("/v1/chat/completions")
-    async def chat_completions(request: Request) -> Response:
+    async def _run_chat_pipeline(
+        payload: dict[str, Any],
+        request: Request,
+        *,
+        return_json_tuple: bool = False,
+        extra_rules: list[str] | None = None,
+        client_requested_stream_override: bool | None = None,
+    ) -> Response | tuple[dict[str, Any] | None, dict[str, str], Response | None]:
+        """Core repair/routing/caching/tracing pipeline shared by /v1/chat/completions, /v1/responses, and /v1/messages."""
         _maybe_hot_reload(request.app)
         t0 = time.perf_counter()
-        try:
-            payload = await request.json()
-        except Exception as exc:
-            return JSONResponse(
-                status_code=400,
-                content={"error": {"message": f"Invalid JSON body: {exc}", "type": "invalid_request_error"}},
-            )
-
-        if not isinstance(payload, dict):
-            return JSONResponse(
-                status_code=400,
-                content={"error": {"message": "Request body must be a JSON object.", "type": "invalid_request_error"}},
-            )
 
         model = str(payload.get("model", "unknown"))
         route = cfg.resolve_route(model)
-        client_wants_stream = bool(payload.get("stream", False))
+        client_wants_stream = (
+            bool(payload.get("stream", False))
+            if client_requested_stream_override is None
+            else client_requested_stream_override
+        )
         has_tools = bool(payload.get("tools"))
         has_rf = cfg.repair_structured_outputs and has_json_response_format(payload)
         choice_mode, required_fn = parse_tool_choice(payload.get("tool_choice"))
-        est_prompt_tokens = estimate_prompt_tokens(payload)
-        applied_rules: list[str] = []
+        applied_rules: list[str] = list(extra_rules or [])
 
         upstream_payload = copy.deepcopy(payload)
         upstream_payload["model"] = route.upstream_model
 
         # 1. Request-side schema sanitization (tools + response_format.json_schema)
         if cfg.sanitize_schemas and has_tools:
-            clean_tools, schema_rules = sanitize_tools(upstream_payload.get("tools"))
+            clean_tools, schema_rules = sanitize_tools(
+                upstream_payload.get("tools"),
+                strip_strict=(route.strip_strict_schema and "vllm" not in route.backend_name.lower() and ":8000" not in route.upstream_url),
+                compact_descriptions=route.compact_tools,
+                canonicalize=cfg.canonicalize_tools,
+            )
             upstream_payload["tools"] = clean_tools
             applied_rules.extend(schema_rules)
 
@@ -654,6 +787,15 @@ def create_app(
             clean_rf, rf_schema_rules = sanitize_response_format(upstream_payload.get("response_format"))
             upstream_payload["response_format"] = clean_rf
             applied_rules.extend(rf_schema_rules)
+
+        # 1b. Forced tool_choice guard: disable parallel_tool_calls to stop vLLM runaway repeats
+        if (
+            has_tools
+            and choice_mode == "function"
+            and upstream_payload.get("parallel_tool_calls") is not False
+        ):
+            upstream_payload["parallel_tool_calls"] = False
+            applied_rules.append("proxy_disable_parallel_for_forced_tool_choice")
 
         effective_tools = copy.deepcopy(upstream_payload.get("tools")) if has_tools else None
         effective_rf = copy.deepcopy(upstream_payload.get("response_format")) if has_rf else None
@@ -664,12 +806,31 @@ def create_app(
             upstream_payload["messages"] = clean_msgs
             applied_rules.extend(req_rules)
 
+        # 2b. Re-inject stripped reasoning_content for multi-turn tool calls
+        if cfg.reasoning_cache and "messages" in upstream_payload:
+            if reasoning_cache.reinject_into_messages(upstream_payload["messages"]):
+                applied_rules.append("proxy_reinject_reasoning_content")
+
+        est_prompt_tokens = estimate_prompt_tokens(upstream_payload)
+        cache_key = f"{route.backend_name}:{route.upstream_model}"
+        kv_status, kv_diff = prefix_tracker.check(cache_key, upstream_payload)
+
         headers = _build_upstream_headers(request, route)
         clients: dict[str, httpx.AsyncClient] = request.app.state.clients
         client = clients.get(route.backend_name, clients["default"])
 
+        def _err_return(resp: Response) -> Response | tuple[dict[str, Any] | None, dict[str, str], Response | None]:
+            if return_json_tuple:
+                return None, {}, resp
+            return resp
+
         # Fast streaming pass-through when there are no tools and no JSON response_format (or unstream_tools is disabled)
-        if client_wants_stream and not has_rf and (not has_tools or not route.unstream_tools):
+        if (
+            not return_json_tuple
+            and client_wants_stream
+            and not has_rf
+            and (not has_tools or not route.unstream_tools)
+        ):
             upstream_req = client.build_request(
                 "POST", "/v1/chat/completions", json=upstream_payload, headers=headers
             )
@@ -695,6 +856,8 @@ def create_app(
                     prompt_tokens_estimated=True,
                     context_limit=ctx_lim,
                     context_warning=ctx_warn,
+                    prefix_cache_status=kv_status,
+                    prefix_cache_diff=kv_diff,
                 )
                 return JSONResponse(
                     status_code=502,
@@ -723,6 +886,8 @@ def create_app(
                     prompt_tokens_estimated=True,
                     context_limit=ctx_lim,
                     context_warning=ctx_warn,
+                    prefix_cache_status=kv_status,
+                    prefix_cache_diff=kv_diff,
                 )
                 return Response(
                     content=body_bytes,
@@ -749,11 +914,15 @@ def create_app(
                 prompt_tokens_estimated=True,
                 context_limit=ctx_lim,
                 context_warning=ctx_warn,
+                prefix_cache_status=kv_status,
+                prefix_cache_diff=kv_diff,
             )
 
             async def _stream_passthrough():
                 try:
-                    async for chunk in upstream_resp.aiter_bytes():
+                    async for chunk in guard_sse_line_stream(
+                        upstream_resp.aiter_lines(), fallback_model=model
+                    ):
                         yield chunk
                 finally:
                     await upstream_resp.aclose()
@@ -766,12 +935,12 @@ def create_app(
                     "X-CallBrace-Repaired": "true" if applied_rules else "false",
                     "X-CallBrace-Rules": ",".join(applied_rules),
                     "X-CallBrace-Backend": route.backend_name,
+                    "X-CallBrace-Prefix-Cache": kv_status,
                 },
             )
 
         # Route forced, cached HTTP-400, or known silent-drop models to prompt-tools
         used_prompt_tools = False
-        cache_key = f"{route.backend_name}:{route.upstream_model}"
         auto_prompt_tools = (
             route.prompt_tools_override is True
             or (
@@ -792,7 +961,8 @@ def create_app(
         raw_preview_before_repair = ""
 
         can_smart_stream = (
-            client_wants_stream
+            not return_json_tuple
+            and client_wants_stream
             and has_tools
             and route.unstream_tools
             and route.smart_stream
@@ -822,6 +992,8 @@ def create_app(
                     raw_preview=str(exc),
                     prompt_tokens=est_prompt_tokens,
                     prompt_tokens_estimated=True,
+                    prefix_cache_status=kv_status,
+                    prefix_cache_diff=kv_diff,
                 )
                 return JSONResponse(
                     status_code=502,
@@ -840,39 +1012,44 @@ def create_app(
                 saw_tool_delta = False
                 live_passthrough = False
                 line_iter = stream_resp.aiter_lines()
+                try:
 
-                async for line in line_iter:
-                    raw_line = (line + "\n").encode("utf-8")
-                    buffered_raw.append(raw_line)
-                    stripped = line.strip()
-                    if not stripped.startswith("data:"):
-                        continue
-                    data_str = stripped[5:].strip()
-                    if data_str == "[DONE]":
-                        break
-                    try:
-                        ev = json.loads(data_str)
-                    except json.JSONDecodeError:
-                        continue
-                    if isinstance(ev, dict):
-                        parsed_events.append(ev)
-                        choices = ev.get("choices") or []
-                        if choices and isinstance(choices[0], dict):
-                            delta = choices[0].get("delta") or {}
-                            if isinstance(delta, dict):
-                                if delta.get("tool_calls"):
-                                    saw_tool_delta = True
-                                if isinstance(delta.get("content"), str):
-                                    acc_text += delta["content"]
+                    async for line in line_iter:
+                        raw_line = (line + "\n").encode("utf-8")
+                        buffered_raw.append(raw_line)
+                        stripped = line.strip()
+                        if not stripped.startswith("data:"):
+                            continue
+                        data_str = stripped[5:].strip()
+                        if data_str == "[DONE]":
+                            break
+                        try:
+                            ev = json.loads(data_str)
+                        except json.JSONDecodeError:
+                            continue
+                        if isinstance(ev, dict):
+                            parsed_events.append(ev)
+                            choices = ev.get("choices") or []
+                            if choices and isinstance(choices[0], dict):
+                                delta = choices[0].get("delta") or {}
+                                if isinstance(delta, dict):
+                                    if delta.get("tool_calls"):
+                                        saw_tool_delta = True
+                                    if isinstance(delta.get("content"), str):
+                                        acc_text += delta["content"]
 
-                    # Once enough clean prose has arrived with no tool markers, flush & stream live!
-                    if (
-                        not saw_tool_delta
-                        and len(acc_text.lstrip()) >= 48
-                        and not _looks_like_tool_prefix(acc_text)
-                    ):
-                        live_passthrough = True
-                        break
+                        # Once enough clean prose has arrived with no tool markers, flush & stream live!
+                        if (
+                            not saw_tool_delta
+                            and len(acc_text.lstrip()) >= 48
+                            and not _looks_like_tool_prefix(acc_text)
+                        ):
+                            live_passthrough = True
+                            break
+
+                except BaseException:
+                    await stream_resp.aclose()
+                    raise
 
                 if live_passthrough:
                     applied_rules.append("proxy_smart_stream_passthrough")
@@ -896,14 +1073,16 @@ def create_app(
                         prompt_tokens_estimated=True,
                         context_limit=ctx_lim,
                         context_warning=ctx_warn,
+                        prefix_cache_status=kv_status,
+                        prefix_cache_diff=kv_diff,
                     )
 
                     async def _flush_and_stream():
                         try:
                             for b in buffered_raw:
                                 yield b
-                            async for rem_line in line_iter:
-                                yield (rem_line + "\n").encode("utf-8")
+                            async for chunk in guard_sse_line_stream(line_iter, fallback_model=model):
+                                yield chunk
                         finally:
                             await stream_resp.aclose()
 
@@ -915,6 +1094,7 @@ def create_app(
                             "X-CallBrace-Repaired": "false",
                             "X-CallBrace-Rules": ",".join(unique_rules),
                             "X-CallBrace-Backend": route.backend_name,
+                            "X-CallBrace-Prefix-Cache": kv_status,
                         },
                     )
                 else:
@@ -938,7 +1118,9 @@ def create_app(
 
         # Standard non-streaming upstream call (including unstreamed tool/structured bridge)
         if resp_json is None and upstream_resp is None:
-            if client_wants_stream and has_tools and route.unstream_tools:
+            if return_json_tuple:
+                upstream_payload["stream"] = False
+            elif client_wants_stream and has_tools and route.unstream_tools:
                 upstream_payload["stream"] = False
                 applied_rules.append("proxy_unstream_tool_bridge")
             elif client_wants_stream and has_rf:
@@ -969,10 +1151,14 @@ def create_app(
                     prompt_tokens_estimated=True,
                     context_limit=ctx_lim,
                     context_warning=ctx_warn,
+                    prefix_cache_status=kv_status,
+                    prefix_cache_diff=kv_diff,
                 )
-                return JSONResponse(
-                    status_code=502,
-                    content={"error": {"message": f"Upstream connection error: {exc}", "type": "upstream_error"}},
+                return _err_return(
+                    JSONResponse(
+                        status_code=502,
+                        content={"error": {"message": f"Upstream connection error: {exc}", "type": "upstream_error"}},
+                    )
                 )
 
         if resp_json is None and upstream_resp is not None:
@@ -1007,10 +1193,14 @@ def create_app(
                         raw_preview=str(exc),
                         prompt_tokens=est_prompt_tokens,
                         prompt_tokens_estimated=True,
+                        prefix_cache_status=kv_status,
+                        prefix_cache_diff=kv_diff,
                     )
-                    return JSONResponse(
-                        status_code=502,
-                        content={"error": {"message": f"Upstream connection error: {exc}", "type": "upstream_error"}},
+                    return _err_return(
+                        JSONResponse(
+                            status_code=502,
+                            content={"error": {"message": f"Upstream connection error: {exc}", "type": "upstream_error"}},
+                        )
                     )
 
             # 2b. Recover from upstream HTTP 500 caused by backend native tool-call JSON parser crash
@@ -1063,11 +1253,15 @@ def create_app(
                     prompt_tokens_estimated=True,
                     context_limit=ctx_lim,
                     context_warning=ctx_warn,
+                    prefix_cache_status=kv_status,
+                    prefix_cache_diff=kv_diff,
                 )
-                return Response(
-                    content=upstream_resp.content,
-                    status_code=upstream_resp.status_code,
-                    media_type=upstream_resp.headers.get("content-type", "application/json"),
+                return _err_return(
+                    Response(
+                        content=upstream_resp.content,
+                        status_code=upstream_resp.status_code,
+                        media_type=upstream_resp.headers.get("content-type", "application/json"),
+                    )
                 )
 
             try:
@@ -1087,11 +1281,15 @@ def create_app(
                     raw_preview=upstream_resp.text[:800],
                     prompt_tokens=est_prompt_tokens,
                     prompt_tokens_estimated=True,
+                    prefix_cache_status=kv_status,
+                    prefix_cache_diff=kv_diff,
                 )
-                return Response(
-                    content=upstream_resp.content,
-                    status_code=upstream_resp.status_code,
-                    media_type=upstream_resp.headers.get("content-type", "application/json"),
+                return _err_return(
+                    Response(
+                        content=upstream_resp.content,
+                        status_code=upstream_resp.status_code,
+                        media_type=upstream_resp.headers.get("content-type", "application/json"),
+                    )
                 )
 
         if not raw_preview_before_repair:
@@ -1208,6 +1406,19 @@ def create_app(
                     logger.debug("Structured Outputs retry failed: %s", exc)
             validation_errors.extend(rf_errors)
 
+        # 4b. Loop Circuit Breaker (stop N identical consecutive tool calls)
+        loop_warning: str | None = None
+        if has_tools and route.loop_guard_max > 0 and resp_json is not None:
+            loop_warning = _check_and_break_loop(
+                upstream_payload.get("messages"), resp_json, route.loop_guard_max
+            )
+            if loop_warning:
+                applied_rules.append("proxy_loop_circuit_breaker")
+
+        # 4c. Remember reasoning_content for Turn 2+ re-injection
+        if cfg.reasoning_cache and resp_json is not None:
+            reasoning_cache.remember_from_response(resp_json, upstream_payload.get("messages"))
+
         # Preserve requested model ID (including "<backend>/" prefix if client used one)
         if isinstance(resp_json, dict) and route.upstream_model != model:
             resp_json["model"] = model
@@ -1247,6 +1458,9 @@ def create_app(
             prompt_tokens_estimated=toks_estimated,
             context_limit=ctx_lim,
             context_warning=ctx_warn,
+            prefix_cache_status=kv_status,
+            prefix_cache_diff=kv_diff,
+            loop_warning=loop_warning,
         )
 
         if cfg.log_repairs and unique_rules and not cfg.trace:
@@ -1257,9 +1471,15 @@ def create_app(
             "X-CallBrace-Rules": ",".join(unique_rules),
             "X-CallBrace-Validation-Errors": str(len(validation_errors)),
             "X-CallBrace-Backend": route.backend_name,
+            "X-CallBrace-Prefix-Cache": kv_status,
         }
         if ctx_warn:
             resp_headers["X-CallBrace-Context-Warning"] = "true"
+        if loop_warning:
+            resp_headers["X-CallBrace-Loop-Detected"] = "true"
+
+        if return_json_tuple:
+            return resp_json, resp_headers, None
 
         if client_wants_stream and resp_json is not None:
             return StreamingResponse(
@@ -1271,12 +1491,285 @@ def create_app(
 
         return JSONResponse(content=resp_json, status_code=200, headers=resp_headers)
 
+    @app.get("/_callbrace/health")
+    async def health() -> dict[str, Any]:
+        return {
+            "status": "ok",
+            "version": __version__,
+            "upstream": cfg.normalized_upstream,
+            "backends": {k: v.normalized_url for k, v in cfg.backends.items()},
+        }
+
+    @app.get("/_callbrace/stats")
+    async def get_stats() -> dict[str, Any]:
+        return stats.snapshot()
+
+    @app.get("/_callbrace/routes")
+    async def get_routes(request: Request) -> dict[str, Any]:
+        _maybe_hot_reload(request.app)
+        return {
+            "default_upstream": cfg.normalized_upstream,
+            "hot_reload_path": cfg.config_path,
+            "backends": {
+                name: {
+                    "url": target.normalized_url,
+                    "strip_prefix": target.strip_prefix,
+                    "has_api_key": bool(target.api_key),
+                }
+                for name, target in cfg.backends.items()
+            },
+            "model_overrides": [
+                {
+                    "pattern": ov.pattern,
+                    "backend": ov.backend,
+                    "prompt_tools": ov.prompt_tools,
+                    "max_retries": ov.max_retries,
+                    "unstream_tools": ov.unstream_tools,
+                    "smart_stream": ov.smart_stream,
+                    "compact_tools": ov.compact_tools,
+                    "strip_strict_schema": ov.strip_strict_schema,
+                    "loop_guard_max": ov.loop_guard_max,
+                }
+                for ov in cfg.model_overrides
+            ],
+        }
+
+    @app.get("/_callbrace/traces")
+    async def get_traces(
+        limit: int = Query(default=50, ge=1, le=500),
+        model: str | None = Query(default=None),
+        repaired_only: bool = Query(default=False),
+    ) -> dict[str, Any]:
+        return {
+            "traces": traces.list_recent(limit=limit, model=model, repaired_only=repaired_only)
+        }
+
+    @app.get("/_callbrace/traces/{trace_id}/export")
+    async def export_trace(trace_id: str) -> Response:
+        entry = traces.get(trace_id)
+        if entry is None:
+            return JSONResponse(
+                status_code=404,
+                content={"error": {"message": f"Trace '{trace_id}' not found"}},
+            )
+        return JSONResponse(content=entry.to_sanitized_export(), status_code=200)
+
+    @app.delete("/_callbrace/traces")
+    async def clear_traces() -> dict[str, str]:
+        traces.clear()
+        return {"status": "cleared"}
+
+    @app.get("/_callbrace/ui", response_class=HTMLResponse)
+    async def inspector_ui() -> HTMLResponse:
+        return HTMLResponse(content=render_inspector_html(), status_code=200)
+
+    @app.get("/favicon.ico", include_in_schema=False)
+    async def favicon() -> Response:
+        return Response(status_code=204)
+
+    @app.get("/v1/models")
+    async def list_models(request: Request) -> Response:
+        _maybe_hot_reload(request.app)
+        clients: dict[str, httpx.AsyncClient] = request.app.state.clients
+        if not cfg.backends:
+            headers = {}
+            if "authorization" in request.headers:
+                headers["authorization"] = request.headers["authorization"]
+            elif cfg.api_key:
+                headers["authorization"] = f"Bearer {cfg.api_key}"
+            try:
+                resp = await clients["default"].get("/v1/models", headers=headers)
+                return Response(
+                    content=resp.content,
+                    status_code=resp.status_code,
+                    media_type=resp.headers.get("content-type", "application/json"),
+                )
+            except httpx.HTTPError as exc:
+                return JSONResponse(
+                    status_code=502,
+                    content={"error": {"message": f"Upstream error: {exc}", "type": "upstream_error"}},
+                )
+
+        aggregated: list[dict[str, Any]] = []
+        for name, target in cfg.backends.items():
+            cli = clients.get(name)
+            if cli is None:
+                continue
+            headers = {"authorization": f"Bearer {target.api_key}"} if target.api_key else {}
+            try:
+                resp = await cli.get("/v1/models", headers=headers, timeout=5.0)
+                if resp.status_code == 200:
+                    data = resp.json()
+                    for item in data.get("data", []):
+                        if isinstance(item, dict) and item.get("id"):
+                            entry = copy.deepcopy(item)
+                            entry["id"] = f"{name}/{item['id']}" if target.strip_prefix else str(item["id"])
+                            entry["owned_by"] = entry.get("owned_by") or name
+                            aggregated.append(entry)
+            except Exception as exc:
+                logger.debug("Skipping unreachable backend '%s' during /v1/models: %s", name, exc)
+
+        return JSONResponse(content={"object": "list", "data": aggregated}, status_code=200)
+
+    @app.post("/v1/chat/completions")
+    async def chat_completions(request: Request) -> Response:
+        try:
+            payload = await request.json()
+        except Exception as exc:
+            return JSONResponse(
+                status_code=400,
+                content={"error": {"message": f"Invalid JSON body: {exc}", "type": "invalid_request_error"}},
+            )
+        if not isinstance(payload, dict):
+            return JSONResponse(
+                status_code=400,
+                content={"error": {"message": "Request body must be a JSON object.", "type": "invalid_request_error"}},
+            )
+        result = await _run_chat_pipeline(payload, request, return_json_tuple=False)
+        assert isinstance(result, Response)
+        return result
+
+    @app.post("/v1/responses")
+    async def openai_responses(request: Request) -> Response:
+        try:
+            body = await request.json()
+        except Exception as exc:
+            return JSONResponse(
+                status_code=400,
+                content={"error": {"message": f"Invalid JSON body: {exc}", "type": "invalid_request_error", "code": "invalid_json", "param": None}},
+            )
+        if not isinstance(body, dict):
+            return JSONResponse(
+                status_code=400,
+                content={"error": {"message": "Request body must be a JSON object.", "type": "invalid_request_error", "code": "invalid_body", "param": None}},
+            )
+        prev_id = body.get("previous_response_id")
+        if isinstance(prev_id, str) and prev_id.strip():
+            return JSONResponse(
+                status_code=400,
+                content={
+                    "error": {
+                        "message": "CallBrace is a stateless proxy and does not store previous_response_id history. Pass the full conversation in `input` instead.",
+                        "type": "invalid_request_error",
+                        "code": "unsupported_parameter",
+                        "param": "previous_response_id",
+                    }
+                },
+            )
+        wants_stream = bool(body.get("stream", False))
+        req_model = str(body.get("model", "unknown"))
+        parallel_tc = bool(body.get("parallel_tool_calls", True))
+        chat_payload, adapter_rules = responses_request_to_chat(body)
+        resp_json, resp_headers, err_resp = await _run_chat_pipeline(
+            chat_payload,
+            request,
+            return_json_tuple=True,
+            extra_rules=adapter_rules,
+            client_requested_stream_override=wants_stream,
+        )
+        if err_resp is not None:
+            raw_err = err_resp.body.decode("utf-8", errors="replace") if getattr(err_resp, "body", None) else "Upstream error"
+            return JSONResponse(
+                status_code=err_resp.status_code,
+                content={"error": {"message": raw_err, "type": "server_error", "code": f"upstream_{err_resp.status_code}", "param": None}},
+            )
+        assert resp_json is not None
+        out_obj = chat_response_to_responses(
+            resp_json,
+            req_model=req_model,
+            parallel_tool_calls=parallel_tc,
+            previous_response_id=None,
+        )
+        if wants_stream:
+            return StreamingResponse(
+                responses_to_sse_chunks(out_obj),
+                status_code=200,
+                media_type="text/event-stream",
+                headers=resp_headers,
+            )
+        return JSONResponse(content=out_obj, status_code=200, headers=resp_headers)
+
+    @app.post("/v1/messages/count_tokens")
+    async def anthropic_count_tokens(request: Request) -> Response:
+        req_id = f"req_{uuid.uuid4().hex[:16]}"
+        try:
+            body = await request.json()
+        except Exception as exc:
+            return JSONResponse(
+                status_code=400,
+                headers={"request-id": req_id},
+                content={"type": "error", "error": {"type": "invalid_request_error", "message": f"Invalid JSON body: {exc}"}},
+            )
+        if not isinstance(body, dict):
+            return JSONResponse(
+                status_code=400,
+                headers={"request-id": req_id},
+                content={"type": "error", "error": {"type": "invalid_request_error", "message": "Request body must be a JSON object."}},
+            )
+        chat_payload, _ = anthropic_request_to_chat(body)
+        est = estimate_prompt_tokens(chat_payload)
+        return JSONResponse(
+            status_code=200,
+            headers={"request-id": req_id},
+            content={"input_tokens": est},
+        )
+
+    @app.post("/v1/messages")
+    async def anthropic_messages(request: Request) -> Response:
+        req_id = f"req_{uuid.uuid4().hex[:16]}"
+        try:
+            body = await request.json()
+        except Exception as exc:
+            return JSONResponse(
+                status_code=400,
+                headers={"request-id": req_id},
+                content={"type": "error", "error": {"type": "invalid_request_error", "message": f"Invalid JSON body: {exc}"}},
+            )
+        if not isinstance(body, dict):
+            return JSONResponse(
+                status_code=400,
+                headers={"request-id": req_id},
+                content={"type": "error", "error": {"type": "invalid_request_error", "message": "Request body must be a JSON object."}},
+            )
+        wants_stream = bool(body.get("stream", False))
+        req_model = str(body.get("model", "unknown"))
+        chat_payload, adapter_rules = anthropic_request_to_chat(body)
+        resp_json, resp_headers, err_resp = await _run_chat_pipeline(
+            chat_payload,
+            request,
+            return_json_tuple=True,
+            extra_rules=adapter_rules,
+            client_requested_stream_override=wants_stream,
+        )
+        if err_resp is not None:
+            raw_err = err_resp.body.decode("utf-8", errors="replace") if getattr(err_resp, "body", None) else "Upstream error"
+            err_type = "invalid_request_error" if 400 <= err_resp.status_code < 500 else "api_error"
+            return JSONResponse(
+                status_code=err_resp.status_code,
+                headers={"request-id": req_id},
+                content={"type": "error", "error": {"type": err_type, "message": raw_err}},
+            )
+        assert resp_json is not None
+        out_headers = dict(resp_headers or {})
+        out_headers["request-id"] = req_id
+        out_obj = chat_response_to_anthropic(resp_json, req_model=req_model)
+        if wants_stream:
+            return StreamingResponse(
+                anthropic_to_sse_chunks(out_obj),
+                status_code=200,
+                media_type="text/event-stream",
+                headers=out_headers,
+            )
+        return JSONResponse(content=out_obj, status_code=200, headers=out_headers)
+
     @app.api_route("/v1/{path:path}", methods=["GET", "POST", "PUT", "DELETE"])
     async def passthrough(path: str, request: Request) -> Response:
         client: httpx.AsyncClient = request.app.state.http
         headers = {}
         if "authorization" in request.headers:
             headers["authorization"] = request.headers["authorization"]
+        elif "x-api-key" in request.headers:
+            headers["authorization"] = f"Bearer {request.headers['x-api-key']}"
         elif cfg.api_key:
             headers["authorization"] = f"Bearer {cfg.api_key}"
         if "content-type" in request.headers:

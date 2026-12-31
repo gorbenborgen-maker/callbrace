@@ -1,0 +1,388 @@
+"""Anthropic Messages API (`/v1/messages`) <-> OpenAI Chat Completions translator.
+
+Zero-LiteLLM native adapter enabling Claude Code and Anthropic SDK clients to use
+local models through CallBrace's full schema-sanitization, tool-repair, and retry pipeline:
+- Translates Anthropic `system`, `messages` (`text`, `thinking`, `tool_use`, `tool_result`),
+  `tools` (`input_schema`), and `tool_choice`.
+- Re-roles embedded `role: "system"` reminders inside `messages[]` to `user` to preserve
+  Ollama / llama.cpp KV prefix-cache stability (ollama/ollama#18431).
+- Emits stateful Anthropic SSE lifecycle events (`message_start` -> `content_block_start` ->
+  `content_block_delta` -> `content_block_stop` -> `message_delta` -> `message_stop`)
+  handling mixed thinking + text + `tool_use` cleanly.
+"""
+
+from __future__ import annotations
+
+import json
+import uuid
+from typing import Any, Iterator
+
+
+def _strip_cache_control(obj: Any) -> Any:
+    if isinstance(obj, dict):
+        return {k: _strip_cache_control(v) for k, v in obj.items() if k != "cache_control"}
+    if isinstance(obj, list):
+        return [_strip_cache_control(i) for i in obj]
+    return obj
+
+
+def _extract_system_text(system: Any) -> str:
+    if isinstance(system, str):
+        return system
+    if isinstance(system, list):
+        parts: list[str] = []
+        for blk in system:
+            if isinstance(blk, str):
+                parts.append(blk)
+            elif isinstance(blk, dict) and isinstance(blk.get("text"), str):
+                parts.append(blk["text"])
+        return "\n\n".join(parts)
+    return ""
+
+
+def _convert_anthropic_tools(raw_tools: Any) -> list[dict[str, Any]]:
+    if not isinstance(raw_tools, list):
+        return []
+    out: list[dict[str, Any]] = []
+    for t in raw_tools:
+        if not isinstance(t, dict) or not isinstance(t.get("name"), str):
+            continue
+        fn: dict[str, Any] = {
+            "name": t["name"],
+            "parameters": _strip_cache_control(t.get("input_schema") or {"type": "object", "properties": {}}),
+        }
+        if t.get("description"):
+            fn["description"] = t["description"]
+        out.append({"type": "function", "function": fn})
+    return out
+
+
+def _convert_anthropic_tool_choice(choice: Any) -> Any:
+    if not isinstance(choice, dict):
+        return None
+    ctype = choice.get("type")
+    if ctype == "auto":
+        return "auto"
+    if ctype == "any":
+        return "required"
+    if ctype == "none":
+        return "none"
+    if ctype == "tool" and isinstance(choice.get("name"), str):
+        return {"type": "function", "function": {"name": choice["name"]}}
+    return None
+
+
+def anthropic_request_to_chat(body: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
+    """Translate an Anthropic `/v1/messages` request into `/v1/chat/completions` format."""
+    rules: list[str] = ["adapter_anthropic_messages"]
+    messages: list[dict[str, Any]] = []
+
+    sys_text = _extract_system_text(body.get("system"))
+    if sys_text.strip():
+        messages.append({"role": "system", "content": sys_text})
+
+    rerolled_embedded_sys = False
+    for msg in body.get("messages") or []:
+        if not isinstance(msg, dict):
+            continue
+        role = str(msg.get("role") or "user")
+        content = msg.get("content")
+
+        # Fix ollama/ollama#18431: embedded system reminders inside messages[] bust KV prefix cache
+        if role == "system":
+            role = "user"
+            rerolled_embedded_sys = True
+
+        if isinstance(content, str):
+            messages.append({"role": role, "content": content})
+            continue
+
+        if not isinstance(content, list):
+            messages.append({"role": role, "content": ""})
+            continue
+
+        if role == "assistant":
+            text_parts: list[str] = []
+            thinking_parts: list[str] = []
+            tool_calls: list[dict[str, Any]] = []
+            for blk in content:
+                if not isinstance(blk, dict):
+                    continue
+                btype = blk.get("type")
+                if btype == "text" and isinstance(blk.get("text"), str):
+                    text_parts.append(blk["text"])
+                elif btype == "thinking" and isinstance(blk.get("thinking"), str):
+                    thinking_parts.append(blk["thinking"])
+                elif btype == "tool_use":
+                    tc_id = str(blk.get("id") or f"toolu_{uuid.uuid4().hex[:12]}")
+                    inp = blk.get("input")
+                    args_str = inp if isinstance(inp, str) else json.dumps(inp if inp is not None else {}, ensure_ascii=False)
+                    tool_calls.append(
+                        {
+                            "id": tc_id,
+                            "type": "function",
+                            "function": {
+                                "name": str(blk.get("name") or ""),
+                                "arguments": args_str,
+                            },
+                        }
+                    )
+            out_msg: dict[str, Any] = {
+                "role": "assistant",
+                "content": "\n".join(text_parts) if text_parts else None,
+            }
+            if thinking_parts:
+                out_msg["reasoning_content"] = "\n".join(thinking_parts)
+            if tool_calls:
+                out_msg["tool_calls"] = tool_calls
+            messages.append(out_msg)
+        else:
+            # User turn may contain both tool_result blocks and text blocks
+            user_text_parts: list[str] = []
+            for blk in content:
+                if not isinstance(blk, dict):
+                    continue
+                btype = blk.get("type")
+                if btype == "tool_result":
+                    tool_use_id = str(blk.get("tool_use_id") or "")
+                    res_content = blk.get("content", "")
+                    if isinstance(res_content, list):
+                        res_str = "\n".join(
+                            str(p.get("text", ""))
+                            for p in res_content
+                            if isinstance(p, dict) and p.get("type") == "text"
+                        )
+                    elif isinstance(res_content, str):
+                        res_str = res_content
+                    else:
+                        res_str = json.dumps(res_content, ensure_ascii=False)
+                    if blk.get("is_error") and not res_str.startswith("Error:"):
+                        res_str = f"Error: {res_str}" if res_str else "Error: Tool execution failed."
+                    messages.append(
+                        {
+                            "role": "tool",
+                            "tool_call_id": tool_use_id,
+                            "content": res_str,
+                        }
+                    )
+                elif btype == "text" and isinstance(blk.get("text"), str):
+                    user_text_parts.append(blk["text"])
+            if user_text_parts:
+                messages.append({"role": "user", "content": "\n".join(user_text_parts)})
+
+    if rerolled_embedded_sys:
+        rules.append("anthropic_rerole_embedded_system")
+
+    chat_payload: dict[str, Any] = {
+        "model": body.get("model", "unknown"),
+        "messages": messages,
+        "stream": False,
+    }
+    if body.get("max_tokens") is not None:
+        chat_payload["max_tokens"] = body["max_tokens"]
+    if body.get("temperature") is not None:
+        chat_payload["temperature"] = body["temperature"]
+    if body.get("top_p") is not None:
+        chat_payload["top_p"] = body["top_p"]
+    if body.get("stop_sequences"):
+        chat_payload["stop"] = body["stop_sequences"]
+
+    tools = _convert_anthropic_tools(body.get("tools"))
+    if tools:
+        chat_payload["tools"] = tools
+
+    raw_tc = body.get("tool_choice")
+    tc = _convert_anthropic_tool_choice(raw_tc)
+    if tc is not None:
+        chat_payload["tool_choice"] = tc
+    if isinstance(raw_tc, dict) and raw_tc.get("disable_parallel_tool_use") is True:
+        chat_payload["parallel_tool_calls"] = False
+
+    return chat_payload, rules
+
+
+def chat_response_to_anthropic(
+    chat_resp: dict[str, Any],
+    *,
+    req_model: str,
+) -> dict[str, Any]:
+    """Convert a repaired OpenAI ChatCompletion dict into an Anthropic `/v1/messages` response."""
+    msg_id = f"msg_{uuid.uuid4().hex[:16]}"
+    model = str(chat_resp.get("model") or req_model)
+
+    choices = chat_resp.get("choices") or []
+    choice = choices[0] if choices and isinstance(choices[0], dict) else {}
+    msg = choice.get("message") if isinstance(choice.get("message"), dict) else {}
+    finish_reason = choice.get("finish_reason") or "stop"
+
+    content_blocks: list[dict[str, Any]] = []
+
+    reasoning = msg.get("reasoning_content") or msg.get("reasoning")
+    if isinstance(reasoning, str) and reasoning:
+        content_blocks.append({"type": "thinking", "thinking": reasoning, "signature": ""})
+
+    text = msg.get("content")
+    if isinstance(text, str) and text:
+        content_blocks.append({"type": "text", "text": text})
+
+    tool_calls = msg.get("tool_calls") or []
+    for tc in tool_calls:
+        if not isinstance(tc, dict):
+            continue
+        fn = tc.get("function") if isinstance(tc.get("function"), dict) else {}
+        raw_args = fn.get("arguments", "{}")
+        if isinstance(raw_args, dict):
+            inp_obj = raw_args
+        else:
+            try:
+                parsed = json.loads(str(raw_args))
+                inp_obj = parsed if isinstance(parsed, dict) else {"value": parsed}
+            except json.JSONDecodeError:
+                inp_obj = {}
+        content_blocks.append(
+            {
+                "type": "tool_use",
+                "id": str(tc.get("id") or f"toolu_{uuid.uuid4().hex[:12]}"),
+                "name": str(fn.get("name") or ""),
+                "input": inp_obj,
+            }
+        )
+
+    if not content_blocks:
+        content_blocks.append({"type": "text", "text": ""})
+
+    if tool_calls or finish_reason == "tool_calls":
+        stop_reason = "tool_use"
+    elif finish_reason == "length":
+        stop_reason = "max_tokens"
+    else:
+        stop_reason = "end_turn"
+
+    usage_in = chat_resp.get("usage") if isinstance(chat_resp.get("usage"), dict) else {}
+    in_tok = int(usage_in.get("prompt_tokens") or 0)
+    out_tok = int(usage_in.get("completion_tokens") or 0)
+
+    return {
+        "id": msg_id,
+        "type": "message",
+        "role": "assistant",
+        "model": model,
+        "content": content_blocks,
+        "stop_reason": stop_reason,
+        "stop_sequence": None,
+        "usage": {
+            "input_tokens": in_tok,
+            "output_tokens": out_tok,
+            "cache_creation_input_tokens": 0,
+            "cache_read_input_tokens": 0,
+        },
+    }
+
+
+def anthropic_to_sse_chunks(msg_obj: dict[str, Any]) -> Iterator[bytes]:
+    """Emit spec-compliant stateful Anthropic Messages SSE events."""
+
+    def _sse(event_name: str, payload: dict[str, Any]) -> bytes:
+        return (
+            f"event: {event_name}\n"
+            f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+        ).encode("utf-8")
+
+    usage = msg_obj.get("usage") or {"input_tokens": 0, "output_tokens": 0}
+    start_msg = {
+        "id": msg_obj.get("id"),
+        "type": "message",
+        "role": "assistant",
+        "model": msg_obj.get("model"),
+        "content": [],
+        "stop_reason": None,
+        "stop_sequence": None,
+        "usage": {"input_tokens": usage.get("input_tokens", 0), "output_tokens": 0, "cache_creation_input_tokens": usage.get("cache_creation_input_tokens", 0), "cache_read_input_tokens": usage.get("cache_read_input_tokens", 0)},
+    }
+    yield _sse("message_start", {"type": "message_start", "message": start_msg})
+
+    for idx, blk in enumerate(msg_obj.get("content") or []):
+        btype = blk.get("type")
+        if btype == "thinking":
+            yield _sse(
+                "content_block_start",
+                {
+                    "type": "content_block_start",
+                    "index": idx,
+                    "content_block": {"type": "thinking", "thinking": "", "signature": ""},
+                },
+            )
+            if blk.get("thinking"):
+                yield _sse(
+                    "content_block_delta",
+                    {
+                        "type": "content_block_delta",
+                        "index": idx,
+                        "delta": {"type": "thinking_delta", "thinking": blk["thinking"]},
+                    },
+                )
+            yield _sse(
+                "content_block_delta",
+                {
+                    "type": "content_block_delta",
+                    "index": idx,
+                    "delta": {"type": "signature_delta", "signature": str(blk.get("signature") or "")},
+                },
+            )
+            yield _sse("content_block_stop", {"type": "content_block_stop", "index": idx})
+        elif btype == "text":
+            yield _sse(
+                "content_block_start",
+                {
+                    "type": "content_block_start",
+                    "index": idx,
+                    "content_block": {"type": "text", "text": ""},
+                },
+            )
+            if blk.get("text"):
+                yield _sse(
+                    "content_block_delta",
+                    {
+                        "type": "content_block_delta",
+                        "index": idx,
+                        "delta": {"type": "text_delta", "text": blk["text"]},
+                    },
+                )
+            yield _sse("content_block_stop", {"type": "content_block_stop", "index": idx})
+        elif btype == "tool_use":
+            yield _sse(
+                "content_block_start",
+                {
+                    "type": "content_block_start",
+                    "index": idx,
+                    "content_block": {
+                        "type": "tool_use",
+                        "id": blk.get("id", f"toolu_{idx}"),
+                        "name": blk.get("name", ""),
+                        "input": {},
+                    },
+                },
+            )
+            partial_json = json.dumps(blk.get("input", {}), ensure_ascii=False)
+            yield _sse(
+                "content_block_delta",
+                {
+                    "type": "content_block_delta",
+                    "index": idx,
+                    "delta": {"type": "input_json_delta", "partial_json": partial_json},
+                },
+            )
+            yield _sse("content_block_stop", {"type": "content_block_stop", "index": idx})
+
+    yield _sse(
+        "message_delta",
+        {
+            "type": "message_delta",
+            "delta": {
+                "stop_reason": msg_obj.get("stop_reason", "end_turn"),
+                "stop_sequence": None,
+            },
+            "usage": {"output_tokens": usage.get("output_tokens", 0)},
+        },
+    )
+    yield _sse("message_stop", {"type": "message_stop"})

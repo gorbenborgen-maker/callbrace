@@ -1,4 +1,4 @@
-# CallBrace v2.1 configuration (multi-backend router + per-model overrides)
+# CallBrace v2.2 configuration (multi-backend router + per-model overrides)
 # Start with: callbrace serve --config callbrace.toml --trace
 # Changes to this file are hot-reloaded automatically while CallBrace is running.
 
@@ -21,6 +21,11 @@ coerce_types = true
 fuzzy_tool_names = true
 unstream_tools = true
 smart_stream = true
+compact_tools = false                 # set true to compress verbose MCP tool descriptions (-30-60% prompt tokens)
+strip_strict_schema = true            # strip `strict: true` for LM Studio / Ollama / Qwen compatibility
+reasoning_cache = true                # re-inject stripped reasoning_content across tool-call turns
+loop_guard_max = 3                    # stop identical consecutive tool-call loops (0 to disable)
+canonicalize_tools = true             # deterministic key sorting for KV prefix-cache stability
 force_prompt_tools = false
 
 # Named backends: call with "<backend>/<model>", e.g. "lmstudio/gemma-3-12b-it"

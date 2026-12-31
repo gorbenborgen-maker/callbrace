@@ -195,7 +195,7 @@ async def _run_check_config(
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="callbrace",
-        description="Drop-in OpenAI-compatible repair proxy for local LLM tool calling and MCP.",
+        description="Drop-in OpenAI/Anthropic/Responses repair proxy for local LLM tool calling and MCP.",
     )
     parser.add_argument("--version", action="version", version=f"callbrace {__version__}")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -221,6 +221,27 @@ def build_parser() -> argparse.ArgumentParser:
         "--smart-stream",
         action="store_true",
         help="Stream plain-text answers live while still buffering and repairing tool calls",
+    )
+    p_serve.add_argument(
+        "--compact-tools",
+        action="store_true",
+        help="MCP Schema Diet: compress verbose tool/parameter descriptions to save 30-60%% prompt tokens",
+    )
+    p_serve.add_argument(
+        "--loop-guard",
+        type=int,
+        default=None,
+        help="Stop identical consecutive tool-call loops after N attempts (default: 3; 0 to disable)",
+    )
+    p_serve.add_argument(
+        "--no-strip-strict",
+        action="store_true",
+        help="Keep `strict: true` inside tool definitions instead of stripping it for local backends",
+    )
+    p_serve.add_argument(
+        "--no-reasoning-cache",
+        action="store_true",
+        help="Disable in-memory reasoning_content round-trip re-injection cache",
     )
     p_serve.add_argument("--force-prompt-tools", action="store_true", help="Force compact <tool_call> prompt mode for all models")
     p_serve.add_argument("--trace", action="store_true", help="Print live Rich repair traces in the terminal")
@@ -307,6 +328,14 @@ def _build_serve_config(args: argparse.Namespace) -> ProxyConfig:
         cfg.unstream_tools = False
     if args.smart_stream:
         cfg.smart_stream = True
+    if args.compact_tools:
+        cfg.compact_tools = True
+    if args.loop_guard is not None:
+        cfg.loop_guard_max = max(0, args.loop_guard)
+    if args.no_strip_strict:
+        cfg.strip_strict_schema = False
+    if args.no_reasoning_cache:
+        cfg.reasoning_cache = False
     if args.force_prompt_tools:
         cfg.force_prompt_tools = True
     if args.trace:
@@ -333,6 +362,9 @@ def main(argv: list[str] | None = None) -> None:
         console.print(
             f"[bold green]CallBrace v{__version__}[/bold green] listening on "
             f"[cyan]http://{cfg.host}:{cfg.port}/v1[/cyan] -> default [cyan]{cfg.normalized_upstream}[/cyan]"
+        )
+        console.print(
+            f"Endpoints:     [dim]/v1/chat/completions  |  /v1/responses  |  /v1/messages[/dim]"
         )
         if cfg.backends:
             routed = ", ".join(f"{k}={v.normalized_url}" for k, v in cfg.backends.items())

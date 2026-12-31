@@ -3,35 +3,36 @@
 [![PyPI version](https://img.shields.io/pypi/v/callbrace.svg)](https://pypi.org/project/callbrace/)
 [![Python 3.10+](https://img.shields.io/pypi/pyversions/callbrace.svg)](https://pypi.org/project/callbrace/)
 [![CI Tests](https://github.com/gorbenborgen-maker/callbrace/actions/workflows/ci.yml/badge.svg)](https://github.com/gorbenborgen-maker/callbrace/actions/workflows/ci.yml)
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](https://github.com/gorbenborgen-maker/callbrace/blob/main/LICENSE)
 
-**Drop-in OpenAI-compatible repair proxy and multi-backend router for local LLM tool calling and MCP schemas.**
+**Drop-in OpenAI / Anthropic / Responses repair proxy and multi-backend router for local LLM tool calling, MCP schemas, and Structured Outputs.**
 
-Sit CallBrace between your OpenAI-compatible client (tested live with **OpenCode Desktop**, **Continue** in VS Code Agent mode, and **Open WebUI**) and your local inference servers (tested live with **Ollama**, **`llama-server`**, and **LM Studio**; compatible with any OpenAI-style backend) to catch and repair the protocol bugs that make local agents crash, return HTTP 400/500, loop endlessly, or leak tool calls as raw text.
+Sit CallBrace between your coding agent or chat client (tested live with **OpenCode Desktop**, **Continue** in VS Code Agent mode, and **Open WebUI**; protocol adapters included for `/v1/responses` and `/v1/messages`) and your local inference servers (tested live with **Ollama**, **`llama-server`**, and **LM Studio**; compatible with any OpenAI-style backend) to catch and repair the protocol bugs that make local agents crash, return HTTP 400/500, loop endlessly, lose KV prefix cache, or leak tool calls as raw text.
 
-100% local, zero telemetry, zero external LLM calls, MIT licensed.
+100% local, zero telemetry, zero external LLM calls, zero heavy dependencies (no LiteLLM), MIT licensed.
 
 ```bash
 pip install callbrace
-callbrace serve --upstream http://127.0.0.1:11434 --port 8787 --trace
+callbrace serve --upstream http://127.0.0.1:11434 --port 8787 --smart-stream --trace
 ```
 
-## What's New in v2.1.0
+## What's New in v2.2.0
 
-- **Smart Stream Buffering (`--smart-stream`):** Streams plain-text answers live token-by-token instead of holding the full response when `tools` are attached, while still buffering and repairing tool calls automatically.
-- **Structured Outputs Repair (`response_format`: `json_object` & `json_schema`):** Sanitizes `json_schema` for local GBNF backends, strips `<think>`/fences, repairs malformed JSON/Python dicts, and runs a 1-shot self-healing retry if required fields are missing.
-- **`tool_choice` Enforcement (`none`, `required`, specific function):** Enforces explicit tool choices in both `prompt_tools` mode and 1-shot self-healing retries.
-- **Auto-Detect Config (`callbrace init-config --detect`) & Hot-Reload:** Probes local Ollama, `llama-server`, LM Studio, and vLLM ports to write `callbrace.toml` automatically, and hot-reloads config changes without restarting `callbrace serve`.
-- **Web Inspector Context Warnings & Sanitized Trace Export:** Shows `prompt_tokens` and **Context truncation risk** warnings in `/_callbrace/ui` and `--trace`, plus **Copy Sanitized Trace** / **Download JSON** (`/_callbrace/traces/{id}/export`) with automatic API-key redaction for bug reports.
-- **GHCR Docker Image & Compose Stack:** Added `.github/workflows/docker.yml` (`ghcr.io/gorbenborgen-maker/callbrace:latest`) and a ready-to-run `docker-compose.yml` for CallBrace + Open WebUI.
+- **OpenAI Responses API (`/v1/responses`) & Anthropic Messages API (`/v1/messages`) Adapters:** Zero-dependency native translators for Codex CLI / OpenAI Agents SDK and Claude Code / Anthropic SDK (including stateful SSE streaming and automatic re-roling of embedded `role: "system"` reminders inside Anthropic `messages[]` to preserve Ollama KV prefix caching).
+- **`reasoning_content` Round-Trip Cache & `</think>` Firewall:** In-memory LRU cache re-injects stripped `reasoning_content` on Turn 2+ for thinking models (Qwen 3 / DeepSeek-R1), while a strict one-way `</think>` gate guarantees inline tool extraction never scans inside `<think>...</think>` or unclosed `<think>` blocks.
+- **Streaming `tool_calls[].index` Re-Indexer & Stream Abort Guard:** Re-indexes parallel streaming tool-call deltas sequentially (`0, 1, 2...`) to fix Ollama's duplicate `index: 0` overwrite bug, and cleanly terminates streams if upstream drops before `[DONE]`.
+- **KV-Cache Stability & Prefix Cache-Diff in Web Inspector:** Deterministic JSON key sorting for tool schemas + live `KV: HIT` / `KV: MISS` badges and diff banners in `/_callbrace/ui` and `--trace` (`X-CallBrace-Prefix-Cache`).
+- **Loop Circuit Breaker (`--loop-guard 3`):** Automatically detects and halts N identical consecutive `(tool_name, args)` calls with clear stop guidance (`X-CallBrace-Loop-Detected: true` and red `LOOP` badge in Web Inspector; pass `--loop-guard 0` to disable).
+- **MCP Schema Diet (`--compact-tools`):** Compresses verbose multi-line MCP tool and parameter descriptions to shrink verbose MCP tool schemas while keeping parameter names, types, and `required` fields untouched.
+- **Hardened Schema & Argument Guards:** Strips `maxLength > 2000` (fixes `llama.cpp` GBNF crashes), strips `strict: true` by default (`--no-strip-strict` to keep), forces `parallel_tool_calls: false` on forced single-function `tool_choice`, handles duplicate `</parameter>` XML tags, unquotes double-quoted `enum`/`const` strings, drops fail-closed `null` tool names, guards truncated `finish_reason == "length"` calls, and adds fuzzy `did you mean '...'?` validation hints.
 
-### Also in v2.0.0
+### Also in v2.1.0 & v2.0.0
 
-- **Available on PyPI (`pip install callbrace`):** Install in one command on Python 3.10+ or run via the included non-root `Dockerfile`.
-- **Multi-Backend Router & `callbrace.toml`:** Route Ollama (`11434`), `llama-server` (`8080`), and LM Studio (`1234`) behind a single `http://127.0.0.1:8787/v1` endpoint using `<backend>/<model>` prefixes (e.g. `ollama/gemma3:12b`, `lmstudio/gemma-3-12b-it`), per-model glob overrides (`prompt_tools`, `max_retries`, `timeout`), live `/v1/models` aggregation, and `callbrace check --config callbrace.toml`.
-- **Built-In Live Web Inspector (`/_callbrace/ui`) + CLI `--trace`:** Zero-CDN dark-mode web UI and Rich terminal panels showing every request, which repair rules fired, and a side-by-side diff of raw upstream output vs. repaired `tool_calls`.
-- **Hard MCP & Agent Benchmark Suite (`--suite mcp-hard`):** 12 harder real-world cases (Continue-style content-part arrays, deeply nested `$defs`/`$ref`+`anyOf`+empty-object MCP schemas, parallel multi-tool calls, and Turn-3 chains) alongside the 30-case `--suite core`.
-- **Open WebUI Native Function Calling & Parallel `tool_call` Fixes:** Verified end-to-end with Open WebUI (Docker) and `ollama/gemma3:12b`, adding Turn-2 anti-loop `<tool_result>` guidance and parallel ```` ```tool_call ```` fence extraction.
+- **Smart Stream Buffering (`--smart-stream`):** Streams plain-text answers live token-by-token when `tools` are attached while buffering and repairing tool calls automatically.
+- **Structured Outputs Repair (`response_format`: `json_object` & `json_schema`):** Sanitizes `json_schema`, strips `<think>`/fences, repairs malformed JSON/Python dicts, and runs a 1-shot self-healing retry on missing required fields.
+- **Multi-Backend Router (`callbrace.toml`), Auto-Detect (`callbrace init-config --detect`), & Hot-Reload:** Route Ollama, `llama-server`, LM Studio, and vLLM behind one `http://127.0.0.1:8787/v1` endpoint with live `/v1/models` aggregation and automatic config hot-reload.
+- **Built-In Live Web Inspector (`/_callbrace/ui`), Context Warnings & Sanitized Trace Export:** Zero-CDN dark-mode UI showing raw vs. repaired diffs, `prompt_tokens` truncation warnings, and 1-click secret-redacted trace export (`/_callbrace/traces/{id}/export`).
+- **GHCR Docker Image & Compose Stack:** `ghcr.io/gorbenborgen-maker/callbrace:latest` and a ready-to-run `docker-compose.yml` for CallBrace + Open WebUI.
 
 ## Real-World Benchmark (`--suite core`, 28 Runs Across 3 Backends, 840 Cases)
 
@@ -44,7 +45,7 @@ Every number below was measured on a single local machine (**RTX 5080**, `temper
 
 ### Ollama (20 Models)
 
-![CallBrace Ollama 20-Model Benchmark](docs/assets/benchmark_ollama_20.png)
+![CallBrace Ollama 20-Model Benchmark](https://raw.githubusercontent.com/gorbenborgen-maker/callbrace/main/docs/assets/benchmark_ollama_20.png)
 
 | Model | Direct | CallBrace | Delta |
 | :--- | :---: | :---: | :---: |
@@ -72,7 +73,7 @@ Every number below was measured on a single local machine (**RTX 5080**, `temper
 
 ### `llama.cpp` (`llama-server --jinja`, 6 GGUF Models)
 
-![CallBrace llama.cpp 6-Model Benchmark](docs/assets/benchmark_llamacpp_6.png)
+![CallBrace llama.cpp 6-Model Benchmark](https://raw.githubusercontent.com/gorbenborgen-maker/callbrace/main/docs/assets/benchmark_llamacpp_6.png)
 
 | Model (GGUF Q4_K_M) | Direct | CallBrace | Delta |
 | :--- | :---: | :---: | :---: |
@@ -94,7 +95,7 @@ Every number below was measured on a single local machine (**RTX 5080**, `temper
 
 ## Hard MCP & Agent Benchmark (`--suite mcp-hard`, 8 Ollama Models, 96 Cases)
 
-![CallBrace Benchmark — mcp-hard (8 Ollama Models)](docs/assets/benchmark_mcp_hard_8.png)
+![CallBrace Benchmark — mcp-hard (8 Ollama Models)](https://raw.githubusercontent.com/gorbenborgen-maker/callbrace/main/docs/assets/benchmark_mcp_hard_8.png)
 
 Tested on RTX 5080 (`temperature=0.0`, `max_tokens=1024`) across 12 harder real-world cases: deeply nested `$defs`/`$ref` + `anyOf` + empty-object MCP schemas, Continue-style content-part arrays, parallel multi-tool calls, broken Turn-3 histories, and negative no-tool Turn-3 checks.
 
@@ -120,6 +121,7 @@ We only list clients we actually tested end-to-end on real workspaces:
 | **OpenCode Desktop (v2)** | Verified | Tested with `gemma3:12b` (fails directly on Ollama with `does not support tools`), `qwen2.5-coder:7b`, and `deepseek-r1:8b`. All three invoked OpenCode's native `Glob` tool and summarized the workspace through CallBrace. |
 | **Continue (VS Code, Agent mode)** | Verified | Tested with `gemma3:12b` invoking Continue's native `ls` tool cleanly. Live testing caught Continue sending OpenAI content-part arrays (`[{"type": "text", "text": "..."}]`), fixed via `req_flatten_text_content_parts`. |
 | **Open WebUI (Docker, Native Function Calling)** | Verified | Tested with `ollama/gemma3:12b` via `http://host.docker.internal:8787/v1`. CallBrace sanitized Open WebUI's tool schema, executed `get_current_time`, and returned a clean Turn-2 answer (live testing also caught and fixed a Turn-2 `<tool_result>` repeat-call loop in `prompt_tools.py`). |
+| **Kilo Code (VS Code)** | Verified | Tested with `gemma3:12b` via Custom Provider (`OpenAI Compatible`, `http://127.0.0.1:8787/v1`). CallBrace sanitized Kilo's 19K-token tool schemas, executed workspace `Glob` calls via prompt-tools fallback, preserved `KV: HIT` prefix reuse across turns (12.7s -> 0.56-1.3s), and streamed final prose via `smart_stream`. |
 | **Cline (VS Code)** | Known Upstream Blocker | Cline's `OpenAI Compatible` provider currently throws `Invalid URL` on `http://127.0.0.1` / `http://localhost` due to an upstream Cline URL validator bug ([cline/cline#11216](https://github.com/cline/cline/issues/11216)), unrelated to CallBrace. |
 
 ## Setup & Usage Guides
@@ -165,21 +167,21 @@ export OLLAMA_CONTEXT_LENGTH=32768
 [Environment]::SetEnvironmentVariable("OLLAMA_CONTEXT_LENGTH", "32768", "User")
 
 callbrace check --upstream http://127.0.0.1:11434
-callbrace serve --upstream http://127.0.0.1:11434 --port 8787 --trace
+callbrace serve --upstream http://127.0.0.1:11434 --port 8787 --smart-stream --trace
 ```
 
 For **`llama-server`**:
 
 ```bash
 llama-server -hf bartowski/google_gemma-3-12b-it-GGUF:Q4_K_M --jinja -c 32768 --port 8080
-callbrace serve --upstream http://127.0.0.1:8080 --port 8787 --trace
+callbrace serve --upstream http://127.0.0.1:8080 --port 8787 --smart-stream --trace
 ```
 
 For **LM Studio (`0.4.32`)** — open **Model Server** in the left sidebar and toggle **Running** on port `1234`:
 
 ```bash
 callbrace check --upstream http://127.0.0.1:1234
-callbrace serve --upstream http://127.0.0.1:1234 --port 8787 --trace
+callbrace serve --upstream http://127.0.0.1:1234 --port 8787 --smart-stream --trace
 ```
 
 #### Option B: Multi-Backend Router (`callbrace.toml`)
@@ -194,11 +196,16 @@ callbrace serve --config callbrace.toml --trace
 
 Edits to `callbrace.toml` are hot-reloaded automatically without restarting CallBrace.
 
-Example `callbrace.toml` (full template in [`callbrace.example.toml`](callbrace.example.toml)):
+Example `callbrace.toml` (full template in [`callbrace.example.toml`](https://github.com/gorbenborgen-maker/callbrace/blob/main/callbrace.example.toml)):
 
 ```toml
 [server]
 upstream = "http://127.0.0.1:11434"   # default fallback backend
+
+[repairs]
+smart_stream = true
+compact_tools = false                 # set true for MCP Schema Diet (-30-60% prompt tokens)
+loop_guard_max = 3                    # halt identical consecutive tool-call loops (0 disables)
 
 [backends.ollama]
 url = "http://127.0.0.1:11434"
@@ -218,7 +225,7 @@ Request any model with a `<backend>/<model>` prefix (such as `ollama/gemma3:12b`
 
 ### Step 3: Inspect Live Repairs (Web Inspector & CLI `--trace`)
 
-![CallBrace Live Web Inspector](docs/inspector_ui.png)
+![CallBrace Live Web Inspector](https://raw.githubusercontent.com/gorbenborgen-maker/callbrace/main/docs/inspector_ui.png)
 
 While CallBrace is running, open the zero-CDN local Web Inspector:
 
@@ -227,15 +234,15 @@ http://127.0.0.1:8787/_callbrace/ui
 ```
 
 Useful local inspection endpoints:
-- `/_callbrace/ui` — live dark-mode Web Inspector with raw-vs-repaired diffs
+- `/_callbrace/ui` — live dark-mode Web Inspector with raw-vs-repaired diffs, `KV: HIT/MISS` prefix badges, and `LOOP` warnings
 - `/_callbrace/stats` — cumulative repair counters and rescue metrics
 - `/_callbrace/routes` — active backend routing table (API keys masked)
-- `/_callbrace/traces` — recent trace ring buffer with `prompt_tokens` and context truncation warnings (`GET` to inspect, `DELETE` to clear)
+- `/_callbrace/traces` — recent trace ring buffer with `prompt_tokens`, KV prefix diff, and context truncation warnings (`GET` to inspect, `DELETE` to clear)
 - `/_callbrace/traces/{id}/export` — redacted, GitHub-Issue-ready JSON export (also available via **Copy Sanitized Trace** in the UI)
 
 ### Step 4: Connect Your Client
 
-Point any OpenAI-compatible client to `http://127.0.0.1:8787/v1` with any non-empty placeholder API key (e.g. `callbrace`).
+Point any OpenAI-compatible client to `http://127.0.0.1:8787/v1` (or Anthropic SDK / Claude Code to `http://127.0.0.1:8787` using `/v1/messages`, or Codex CLI / Responses API clients to `/v1/responses`) with any non-empty placeholder API key (e.g. `callbrace`).
 
 #### OpenCode Desktop (`~/.config/opencode/opencode.jsonc`)
 
@@ -338,14 +345,14 @@ callbrace bench --upstream http://127.0.0.1:11434 --models gemma3:12b --suite al
 
 | Layer | Failure Mode | What CallBrace Does |
 | :--- | :--- | :--- |
-| **MCP & GBNF Schemas** | `llama-server` crashes or locks out keys on missing `type`, `{"not": {}}`, `anyOf` nullable, `$defs`/`$ref`, `type: ["string", "null"]`, or nested `{"type": "object", "properties": {}}` | Sanitizes schemas and opens empty nested object properties (`additionalProperties: true`) before forwarding upstream |
-| **Turn-2 History & Content Parts** | Ollama HTTP 400 on object `arguments` in history; strict Jinja templates rejecting orphaned `role: "tool"` or consecutive `user` turns; clients like Continue sending text-only OpenAI content-part arrays `[{"type": "text", "text": "..."}]` | Normalizes historical `arguments` to JSON strings, links missing `tool_call_id`s, rescues orphaned tool outputs, merges consecutive roles, and flattens text-only content-part arrays (preserving multimodal `image_url` parts) |
-| **Unsupported Native `tools` & Turn-2 Loops** | Models/templates that return HTTP 400 (`does not support tools`, `unable to generate parser for this template`), silently ignore `tools`, or infinitely re-call a tool after `<tool_result>` (`gemma3`, `deepseek-r1`, `phi4-mini`, `Mistral-7B-Instruct-v0.3` GGUF) | Automatically switches to compact `<tool_call>` prompt-tools mode with explicit post-`<tool_result>` stop guidance and caches the fallback per model |
-| **Leaked Inline & Parallel Calls** | Local models emit `<tool_call>...</tool_call>`, nested XML `<name>...</name><arguments>...</arguments>`, `<function name="..." arguments='...'/>`, `<function=name>{...}</function>`, `[TOOL_CALLS]`, `tool_name[ARGS]{...}`, fenced ```` ```tool_call ````/```` ```json ````, or bare JSON in `content` / `reasoning_content` | Extracts single and parallel calls into spec-compliant OpenAI `tool_calls` with `finish_reason: "tool_calls"` |
-| **Malformed JSON & Python Dicts** | Trailing commas, unescaped newlines or inner quotes in code strings, truncated braces, double-encoded JSON, Python single-quoted dicts, mixed JSON `true`/`false`/`null` + single quotes | Zero-dependency deterministic JSON repair, optional-`null` stripping, nested-args unwrapping, and scalar type coercion (`"42"` -> `42`, `"false"` -> `false`) |
-| **Upstream HTTP 500 Parse Crashes** | Local servers return HTTP 500 when a model emits invalid JSON inside a native tool call | Catches retryable backend parser 500s and runs a 1-shot RFC-8259 self-healing retry |
-| **Streaming Drops** | Local backends drop or corrupt `tool_calls` delta chunks on `stream: true` | Unstreams tool requests upstream, repairs cleanly, and re-emits valid OpenAI SSE chunks |
-| **Schema Violations & Empty Replies** | Missing required params, schema-echo responses, minor tool-name typos (`readFile` vs `read_file`), or empty completions | Fuzzy-matches unambiguous tool names and runs a 1-shot silent self-healing retry with exact validation errors |
+| **MCP & GBNF Schemas** | `llama-server` crashes or locks out keys on missing `type`, `{"not": {}}`, `maxLength > 2000`, `strict: true`, `anyOf` nullable, `$defs`/`$ref`, `type: ["string", "null"]`, or nested `{"type": "object", "properties": {}}` | Sanitizes schemas, strips oversized bounds & `strict: true`, sorts keys for KV-cache stability, optionally compresses verbose descriptions (`--compact-tools`), and opens empty nested object properties (`additionalProperties: true`) |
+| **Turn-2 History & Reasoning** | Ollama HTTP 400 on object `arguments` in history; clients stripping `reasoning_content` on Turn 2+; strict Jinja templates rejecting orphaned `role: "tool"` or consecutive `user` turns; Continue content-part arrays | Normalizes historical `arguments`, re-injects cached `reasoning_content` by `tool_call.id`, links missing `tool_call_id`s, rescues orphaned tool outputs, merges consecutive roles, and flattens text-only content-part arrays |
+| **Protocol Adapters** | Codex CLI (`/v1/responses`) and Claude Code (`/v1/messages`) needing local OpenAI backends without LiteLLM; embedded Anthropic `role: "system"` busting Ollama prefix cache | Native zero-dependency `/v1/responses` and `/v1/messages` adapters with stateful SSE streaming and embedded system re-roling |
+| **Unsupported Native `tools` & Loops** | Models/templates returning HTTP 400 (`does not support tools`), silently ignoring `tools`, or infinitely repeating identical tool calls | Automatically switches to compact `<tool_call>` prompt-tools mode and halts identical consecutive loops via the Loop Circuit Breaker (`--loop-guard`) |
+| **Leaked Inline & Parallel Calls** | Local models emit `<tool_call>`, nested XML, `<function=name><parameter=k>v</parameter></function>` (including duplicate `</parameter>`), `[TOOL_CALLS]`, `tool_name[ARGS]{...}`, fenced ```` ```tool_call ````, or bare JSON | Enforces a strict `</think>` firewall, then extracts single and parallel calls into spec-compliant OpenAI `tool_calls` |
+| **Malformed JSON & Arguments** | Trailing commas, unescaped newlines/quotes, truncated braces, double-quoted enums, `null` optional args, `null` tool names, or truncated `finish_reason: "length"` calls | Deterministic JSON repair, enum unquoting, optional-`null` stripping, fail-closed `null` tool-name filtering, scalar coercion, and truncated-call detection |
+| **Streaming Drops & Index Overwrites** | Ollama emits parallel streaming `tool_calls` all with `index: 0`, or upstream closes before `[DONE]` | Re-indexes `delta.tool_calls[].index` sequentially (`0, 1, 2...`), guards premature EOF with clean `[DONE]`, and bridges/repairs tool streams |
+| **Schema Violations & Empty Replies** | Missing required params, typos in keys (`pageNumber` vs `page_number`), schema-echo responses, or empty completions | Fuzzy-matches unambiguous tool names and runs a 1-shot self-healing retry with exact `did you mean '...'?` validation errors |
 
 ## What CallBrace Intentionally Does NOT Fix
 
@@ -354,14 +361,14 @@ CallBrace is a **protocol repair layer**, not a benchmark cheat. The remaining *
 - **Tool hallucinations on general-knowledge or already-answered Turn-3 questions:** Models like `llama3.1:8b`, `llama3.2:3b`, and `mistral:7b` occasionally invent a redundant tool call instead of answering in plain text.
 - **Wrong tool choice, missing parallel call, or prose refusal:** Smaller models sometimes call `list_dir` instead of `read_file`/`grep_search`, emit only one of two requested parallel calls, or answer in prose instead of calling a tool.
 - **Truncated string content:** `llama3.2:3b` and `Meta-Llama-3.1-8B-Instruct-GGUF` occasionally truncate code strings mid-token (`"msg = "`).
-- **Wrong argument value:** `DeepSeek-R1-Distill-Qwen-7B-GGUF` passed an incorrect regex pattern on `basic_03` and wrapped an enum string in extra quotes on `select_03`.
+- **Wrong argument value:** `DeepSeek-R1-Distill-Qwen-7B-GGUF` passed an incorrect regex pattern on `basic_03`.
 
 ## Changelog & Tests
 
-See [`CHANGELOG.md`](CHANGELOG.md) for the full release history.
+See [`CHANGELOG.md`](https://github.com/gorbenborgen-maker/callbrace/blob/main/CHANGELOG.md) for the full release history.
 
 ```bash
 python -m unittest discover -s tests -v
 ```
 
-All 82 stdlib `unittest` regression tests run in ~0.35s with zero network calls.
+All stdlib `unittest` regression tests run in under 0.5s with zero network calls.

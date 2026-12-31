@@ -9,7 +9,7 @@ services:
     build: .
     container_name: callbrace
     ports:
-      - "8787:8787"
+      - "127.0.0.1:8787:8787"
     extra_hosts:
       - "host.docker.internal:host-gateway"
     command:

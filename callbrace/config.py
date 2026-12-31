@@ -46,6 +46,9 @@ class ModelOverride:
     timeout: float | None = None
     unstream_tools: bool | None = None
     smart_stream: bool | None = None
+    compact_tools: bool | None = None
+    strip_strict_schema: bool | None = None
+    loop_guard_max: int | None = None
 
 
 @dataclass
@@ -61,6 +64,9 @@ class ResolvedRoute:
     max_retries: int
     unstream_tools: bool
     smart_stream: bool = False
+    compact_tools: bool = False
+    strip_strict_schema: bool = True
+    loop_guard_max: int = 3
 
 
 @dataclass
@@ -81,6 +87,11 @@ class ProxyConfig:
     fuzzy_tool_names: bool = True
     unstream_tools: bool = True
     smart_stream: bool = False
+    compact_tools: bool = False
+    strip_strict_schema: bool = True
+    reasoning_cache: bool = True
+    loop_guard_max: int = 3
+    canonicalize_tools: bool = True
     api_key: str | None = None
     log_repairs: bool = True
     force_prompt_tools: bool = False
@@ -129,6 +140,9 @@ class ProxyConfig:
         max_retries = self.max_retries
         unstream_tools = self.unstream_tools
         smart_stream = self.smart_stream
+        compact_tools = self.compact_tools
+        strip_strict_schema = self.strip_strict_schema
+        loop_guard_max = self.loop_guard_max
 
         if ov is not None:
             if ov.backend and backend_name == "default" and ov.backend in self.backends:
@@ -147,6 +161,12 @@ class ProxyConfig:
                 unstream_tools = ov.unstream_tools
             if ov.smart_stream is not None:
                 smart_stream = ov.smart_stream
+            if ov.compact_tools is not None:
+                compact_tools = ov.compact_tools
+            if ov.strip_strict_schema is not None:
+                strip_strict_schema = ov.strip_strict_schema
+            if ov.loop_guard_max is not None:
+                loop_guard_max = ov.loop_guard_max
 
         return ResolvedRoute(
             backend_name=backend_name,
@@ -158,6 +178,9 @@ class ProxyConfig:
             max_retries=max_retries,
             unstream_tools=unstream_tools,
             smart_stream=smart_stream,
+            compact_tools=compact_tools,
+            strip_strict_schema=strip_strict_schema,
+            loop_guard_max=loop_guard_max,
         )
 
     def apply_hot_reload(self, updated: ProxyConfig) -> None:
@@ -175,6 +198,11 @@ class ProxyConfig:
         self.fuzzy_tool_names = updated.fuzzy_tool_names
         self.unstream_tools = updated.unstream_tools
         self.smart_stream = updated.smart_stream
+        self.compact_tools = updated.compact_tools
+        self.strip_strict_schema = updated.strip_strict_schema
+        self.reasoning_cache = updated.reasoning_cache
+        self.loop_guard_max = updated.loop_guard_max
+        self.canonicalize_tools = updated.canonicalize_tools
         self.force_prompt_tools = updated.force_prompt_tools
         self.log_repairs = updated.log_repairs
         self.context_warn_threshold = updated.context_warn_threshold
@@ -222,6 +250,9 @@ def load_config_from_toml(path: str | Path) -> ProxyConfig:
                     timeout=float(entry["timeout"]) if "timeout" in entry else None,
                     unstream_tools=bool(entry["unstream_tools"]) if "unstream_tools" in entry else None,
                     smart_stream=bool(entry["smart_stream"]) if "smart_stream" in entry else None,
+                    compact_tools=bool(entry["compact_tools"]) if "compact_tools" in entry else None,
+                    strip_strict_schema=bool(entry["strip_strict_schema"]) if "strip_strict_schema" in entry else None,
+                    loop_guard_max=int(entry["loop_guard_max"]) if "loop_guard_max" in entry else None,
                 )
             )
 
@@ -247,6 +278,11 @@ def load_config_from_toml(path: str | Path) -> ProxyConfig:
         fuzzy_tool_names=bool(repairs.get("fuzzy_tool_names", True)),
         unstream_tools=bool(repairs.get("unstream_tools", True)),
         smart_stream=bool(repairs.get("smart_stream", False)),
+        compact_tools=bool(repairs.get("compact_tools", False)),
+        strip_strict_schema=bool(repairs.get("strip_strict_schema", True)),
+        reasoning_cache=bool(repairs.get("reasoning_cache", True)),
+        loop_guard_max=int(repairs.get("loop_guard_max", 3)),
+        canonicalize_tools=bool(repairs.get("canonicalize_tools", True)),
         force_prompt_tools=bool(repairs.get("force_prompt_tools", False)),
         log_repairs=bool(server.get("log_repairs", True)),
         trace=bool(server.get("trace", False)),
@@ -264,7 +300,7 @@ def generate_detected_config_toml(probes: list[dict[str, Any]]) -> str:
     default_url = str(online[0]["url"]) if online else "http://127.0.0.1:11434"
 
     lines = [
-        "# CallBrace v2.1 configuration (auto-detected via `callbrace init-config --detect`)",
+        "# CallBrace v2.2 configuration (auto-detected via `callbrace init-config --detect`)",
         "# Start with: callbrace serve --config callbrace.toml --trace",
         "# Changes to this file are hot-reloaded automatically while CallBrace is running.",
         "",
@@ -287,6 +323,11 @@ def generate_detected_config_toml(probes: list[dict[str, Any]]) -> str:
         "fuzzy_tool_names = true",
         "unstream_tools = true",
         "smart_stream = true",
+        "compact_tools = false",
+        "strip_strict_schema = true",
+        "reasoning_cache = true",
+        "loop_guard_max = 3",
+        "canonicalize_tools = true",
         "force_prompt_tools = false",
         "",
         '# Named backends: call with "<backend>/<model>", e.g. "ollama/gemma3:12b"',
@@ -316,7 +357,7 @@ def generate_detected_config_toml(probes: list[dict[str, Any]]) -> str:
     return "\n".join(lines)
 
 
-EXAMPLE_CONFIG_TOML = """# CallBrace v2.1 configuration (multi-backend router + per-model overrides)
+EXAMPLE_CONFIG_TOML = """# CallBrace v2.2 configuration (multi-backend router + per-model overrides)
 # Start with: callbrace serve --config callbrace.toml --trace
 # Changes to this file are hot-reloaded automatically while CallBrace is running.
 
@@ -339,6 +380,11 @@ coerce_types = true
 fuzzy_tool_names = true
 unstream_tools = true
 smart_stream = true
+compact_tools = false                 # set true to compress verbose MCP tool descriptions (-30-60% prompt tokens)
+strip_strict_schema = true            # strip `strict: true` for LM Studio / Ollama / Qwen compatibility
+reasoning_cache = true                # re-inject stripped reasoning_content across tool-call turns
+loop_guard_max = 3                    # stop identical consecutive tool-call loops (0 to disable)
+canonicalize_tools = true             # deterministic key sorting for KV prefix-cache stability
 force_prompt_tools = false
 
 # Named backends: call with "<backend>/<model>", e.g. "lmstudio/gemma-3-12b-it"

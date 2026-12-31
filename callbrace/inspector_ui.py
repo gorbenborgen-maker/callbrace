@@ -66,10 +66,23 @@ def render_inspector_html() -> str:
       background: var(--panel-2);
       color: var(--cyan);
     }}
+    .badge-ok {{
+      color: var(--green);
+      border-color: rgba(63,185,80,0.45);
+      background: rgba(63,185,80,0.12);
+    }}
     .badge-warn {{
       color: var(--yellow);
       border-color: rgba(210,153,34,0.45);
       background: rgba(210,153,34,0.12);
+    }}
+    .badge-err {{
+      color: var(--red);
+      border-color: rgba(248,81,73,0.45);
+      background: rgba(248,81,73,0.14);
+    }}
+    .badge-muted {{
+      color: var(--muted);
     }}
     .controls {{
       display: flex;
@@ -188,6 +201,16 @@ def render_inspector_html() -> str:
       font-size: 12px;
       margin-bottom: 10px;
     }}
+    .loop-banner {{
+      background: rgba(248,81,73,0.14);
+      border: 1px solid rgba(248,81,73,0.45);
+      color: var(--red);
+      border-radius: 6px;
+      padding: 8px 12px;
+      font-family: var(--mono);
+      font-size: 12px;
+      margin-bottom: 10px;
+    }}
     .diff-grid {{
       display: grid;
       grid-template-columns: 1fr 1fr;
@@ -256,7 +279,7 @@ def render_inspector_html() -> str:
 
     <div class="section-title">Recent Traces (click row to inspect Raw vs Repaired or export sanitized trace)</div>
     <div class="trace-list" id="traceList">
-      <div class="empty">Waiting for requests on /v1/chat/completions...</div>
+      <div class="empty">Waiting for requests on /v1/chat/completions, /v1/responses, or /v1/messages...</div>
     </div>
   </main>
 
@@ -265,7 +288,7 @@ def render_inspector_html() -> str:
     const openIds = new Set();
 
     function esc(s) {{
-      return String(s || "").replace(/[&<>"]/g, c => ({{"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}})[c]);
+      return String(s || "").replace(/[&<>"']/g, c => ({{"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}})[c]);
     }}
 
     async function exportTrace(id, mode, btnEl) {{
@@ -343,6 +366,23 @@ def render_inspector_html() -> str:
           const tokBadge = t.prompt_tokens
             ? `<span class="badge${{t.context_warning ? ' badge-warn' : ''}}">${{tokPrefix}}${{t.prompt_tokens}} tok</span>`
             : "";
+          let kvBadge = "";
+          if (t.prefix_cache_status === "hit") {{
+            kvBadge = `<span class="badge badge-ok" title="Prefix cache stable">KV: HIT</span>`;
+          }} else if (t.prefix_cache_status === "miss") {{
+            kvBadge = `<span class="badge badge-warn" title="${{esc(t.prefix_cache_diff || 'Prefix changed')}}">KV: MISS</span>`;
+          }} else if (t.prefix_cache_status === "cold") {{
+            kvBadge = `<span class="badge badge-muted">KV: COLD</span>`;
+          }}
+          const loopBadge = t.loop_warning
+            ? `<span class="badge badge-err">LOOP</span>`
+            : "";
+          const loopBanner = t.loop_warning
+            ? `<div class="loop-banner">⛔ ${{esc(t.loop_warning)}}</div>`
+            : "";
+          const kvBanner = t.prefix_cache_diff
+            ? `<div class="ctx-banner">⚡ Prefix Cache Miss: ${{esc(t.prefix_cache_diff)}}</div>`
+            : "";
           const warnHtml = t.context_warning
             ? `<div class="ctx-banner">⚠ ${{esc(t.context_warning)}}</div>`
             : "";
@@ -356,6 +396,8 @@ def render_inspector_html() -> str:
                   <span style="color:var(--muted)">HTTP ${{t.status_code}}</span>
                   <span style="color:var(--muted)">${{t.latency_ms}}ms</span>
                   ${{tokBadge}}
+                  ${{kvBadge}}
+                  ${{loopBadge}}
                 </div>
                 <div class="trace-meta">
                   <span>${{esc(t.time_str)}}</span>
@@ -363,6 +405,8 @@ def render_inspector_html() -> str:
                 </div>
               </div>
               <div class="trace-body">
+                ${{loopBanner}}
+                ${{kvBanner}}
                 ${{warnHtml}}
                 <div class="trace-toolbar">
                   <div>${{rulesHtml}}</div>

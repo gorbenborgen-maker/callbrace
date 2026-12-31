@@ -1,17 +1,28 @@
 # CallBrace
 
-Drop-in OpenAI-compatible repair proxy and multi-backend router for local LLM tool calling and MCP schemas.
+[![PyPI version](https://img.shields.io/pypi/v/callbrace.svg)](https://pypi.org/project/callbrace/)
+[![Python 3.10+](https://img.shields.io/pypi/pyversions/callbrace.svg)](https://pypi.org/project/callbrace/)
+[![CI Tests](https://github.com/gorbenborgen-maker/callbrace/actions/workflows/ci.yml/badge.svg)](https://github.com/gorbenborgen-maker/callbrace/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-Sit CallBrace between your OpenAI-compatible coding agent (tested live with **OpenCode** and **Continue** in VS Code Agent mode) and your local inference servers (tested live with **Ollama**, **`llama-server`**, and **LM Studio**; compatible with any OpenAI-style local backend) to catch and repair the protocol bugs that make local agents crash, return HTTP 400/500, or leak tool calls as raw text.
+**Drop-in OpenAI-compatible repair proxy and multi-backend router for local LLM tool calling and MCP schemas.**
+
+Sit CallBrace between your OpenAI-compatible client (tested live with **OpenCode Desktop**, **Continue** in VS Code Agent mode, and **Open WebUI**) and your local inference servers (tested live with **Ollama**, **`llama-server`**, and **LM Studio**; compatible with any OpenAI-style backend) to catch and repair the protocol bugs that make local agents crash, return HTTP 400/500, loop endlessly, or leak tool calls as raw text.
 
 100% local, zero telemetry, zero external LLM calls, MIT licensed.
 
+```bash
+pip install callbrace
+callbrace serve --upstream http://127.0.0.1:11434 --port 8787 --trace
+```
+
 ## What's New in v2.0.0
 
-- **Multi-Backend Router & `callbrace.toml`:** Route Ollama (`11434`), `llama-server` (`8080`), and LM Studio (`1234`) behind a single `http://127.0.0.1:8787/v1` endpoint using `<backend>/<model>` prefixes (e.g. `lmstudio/gemma-3-12b-it`), per-model glob overrides (`prompt_tools`, `max_retries`, `timeout`), and automatic `/v1/models` aggregation. Generate a starter config with `callbrace init-config`.
+- **Available on PyPI (`pip install callbrace`):** Install in one command on Python 3.10+ or run via the included non-root `Dockerfile`.
+- **Multi-Backend Router & `callbrace.toml`:** Route Ollama (`11434`), `llama-server` (`8080`), and LM Studio (`1234`) behind a single `http://127.0.0.1:8787/v1` endpoint using `<backend>/<model>` prefixes (e.g. `ollama/gemma3:12b`, `lmstudio/gemma-3-12b-it`), per-model glob overrides (`prompt_tools`, `max_retries`, `timeout`), live `/v1/models` aggregation, and `callbrace check --config callbrace.toml`.
 - **Built-In Live Web Inspector (`/_callbrace/ui`) + CLI `--trace`:** Zero-CDN dark-mode web UI and Rich terminal panels showing every request, which repair rules fired, and a side-by-side diff of raw upstream output vs. repaired `tool_calls`.
-- **Hard MCP & Agent Benchmark Suite (`--suite mcp-hard`):** Adds 12 new real-world torture cases (Continue-style content-part arrays, deeply nested `$defs`/`$ref`+`anyOf`+empty-object MCP schemas, parallel multi-tool calls, and Turn-3 chains) alongside the original 30-case `--suite core`.
-- **Docker & PyPI Release Automation:** Non-root `Dockerfile` with healthcheck and GitHub Actions CI + PyPI Trusted Publisher workflow (`.github/workflows/publish.yml`).
+- **Hard MCP & Agent Benchmark Suite (`--suite mcp-hard`):** 12 harder real-world cases (Continue-style content-part arrays, deeply nested `$defs`/`$ref`+`anyOf`+empty-object MCP schemas, parallel multi-tool calls, and Turn-3 chains) alongside the 30-case `--suite core`.
+- **Open WebUI Native Function Calling & Parallel `tool_call` Fixes:** Verified end-to-end with Open WebUI (Docker) and `ollama/gemma3:12b`, adding Turn-2 anti-loop `<tool_result>` guidance and parallel ```` ```tool_call ```` fence extraction.
 
 ## Real-World Benchmark (`--suite core`, 28 Runs Across 3 Backends, 840 Cases)
 
@@ -106,7 +117,13 @@ We only list clients we actually tested end-to-end on real workspaces:
 
 ### Step 1: Install CallBrace
 
-Requires Python 3.10+.
+Requires Python 3.10+. Install directly from PyPI:
+
+```bash
+pip install callbrace
+```
+
+Or install from source:
 
 ```bash
 git clone https://github.com/gorbenborgen-maker/callbrace.git
@@ -114,18 +131,18 @@ cd callbrace
 pip install -e .
 ```
 
-Or run via Docker:
+Or run in Docker (non-root container with built-in healthcheck):
 
 ```bash
 docker build -t callbrace .
 docker run --rm -p 8787:8787 callbrace serve --host 0.0.0.0 --upstream http://host.docker.internal:11434
 ```
 
-### Step 2: Start Your Local Backend & CallBrace
+### Step 2: Start CallBrace
 
-#### Option A: Single Backend (Ollama, `llama-server`, or LM Studio)
+#### Option A: Single Backend (Fastest Start)
 
-For **Ollama** (set context length to `32768` first so coding agents don't truncate tool schemas):
+For **Ollama** — set `OLLAMA_CONTEXT_LENGTH=32768` first so coding agents don't silently truncate long tool schemas:
 
 ```bash
 # Linux / macOS
@@ -154,7 +171,7 @@ callbrace serve --upstream http://127.0.0.1:1234 --port 8787 --trace
 
 #### Option B: Multi-Backend Router (`callbrace.toml`)
 
-Generate a starter config and route Ollama, `llama-server`, and LM Studio behind one port:
+Route Ollama, `llama-server`, and LM Studio behind one `http://127.0.0.1:8787/v1` endpoint with per-model overrides and live `/v1/models` aggregation:
 
 ```bash
 callbrace init-config
@@ -162,23 +179,45 @@ callbrace check --config callbrace.toml
 callbrace serve --config callbrace.toml --trace
 ```
 
-Then request `ollama/gemma3:12b`, `lmstudio/gemma-3-12b-it`, or `llamacpp/Qwen3-8B` from any client pointed at `http://127.0.0.1:8787/v1`.
+Example `callbrace.toml` (full template in [`callbrace.example.toml`](callbrace.example.toml)):
 
-### Step 3: Open the Live Web Inspector
+```toml
+default_backend = "ollama"
+
+[backends.ollama]
+url = "http://127.0.0.1:11434"
+
+[backends.llamacpp]
+url = "http://127.0.0.1:8080"
+
+[backends.lmstudio]
+url = "http://127.0.0.1:1234"
+
+[models."gemma3*"]
+prompt_tools = "always"
+```
+
+Request any model with a `<backend>/<model>` prefix (such as `ollama/gemma3:12b`, `lmstudio/gemma-3-12b-it`, or `llamacpp/Qwen3-8B`), or omit the prefix to route to `default_backend`.
+
+### Step 3: Inspect Live Repairs (Web Inspector & CLI `--trace`)
 
 ![CallBrace Live Web Inspector](docs/inspector_ui.png)
 
-While CallBrace is running, open:
+While CallBrace is running, open the zero-CDN local Web Inspector:
 
 ```text
 http://127.0.0.1:8787/_callbrace/ui
 ```
 
-Inspect live repair counters (`/_callbrace/stats`), active routes (`/_callbrace/routes`), and raw-vs-repaired diffs (`/_callbrace/traces`) with zero external dependencies.
+Useful local inspection endpoints:
+- `/_callbrace/ui` — live dark-mode Web Inspector with raw-vs-repaired diffs
+- `/_callbrace/stats` — cumulative repair counters and rescue metrics
+- `/_callbrace/routes` — active backend routing table (API keys masked)
+- `/_callbrace/traces` — recent trace ring buffer (`GET` to inspect, `DELETE` to clear)
 
-### Step 4: Connect Your Coding Agent
+### Step 4: Connect Your Client
 
-Point any OpenAI-compatible client to `http://127.0.0.1:8787/v1` (any non-empty API key works, e.g. `callbrace`).
+Point any OpenAI-compatible client to `http://127.0.0.1:8787/v1` with any non-empty placeholder API key (e.g. `callbrace`).
 
 #### OpenCode Desktop (`~/.config/opencode/opencode.jsonc`)
 
@@ -236,13 +275,16 @@ models:
 
 #### Open WebUI (Docker — Native Function Calling)
 
-Start CallBrace bound to `0.0.0.0` so the container can reach it:
+Bind CallBrace to `0.0.0.0` so the Docker container can reach it:
 
 ```bash
 callbrace serve --host 0.0.0.0 --config callbrace.toml --trace
 ```
 
-Point Open WebUI's OpenAI base URL to `http://host.docker.internal:8787/v1` (with any placeholder API key like `local`), select a routed model such as `ollama/gemma3:12b`, and set **Controls → Advanced Params → Function Calling** to **Native**.
+In Open WebUI:
+1. Go to **Admin Panel -> Settings -> Connections -> OpenAI API** and add `http://host.docker.internal:8787/v1` with any placeholder API key (e.g. `local`).
+2. Select a routed model such as `ollama/gemma3:12b`.
+3. Under **Controls -> Advanced Params -> Function Calling**, select **Native**.
 
 #### Python / OpenAI SDK (Custom Agents & MCP Clients)
 
@@ -255,7 +297,7 @@ client = OpenAI(
 )
 
 resp = client.chat.completions.create(
-    model="gemma3:12b",
+    model="ollama/gemma3:12b",
     messages=[{"role": "user", "content": "List files in the current directory"}],
     tools=[...],
 )
@@ -280,8 +322,8 @@ callbrace bench --upstream http://127.0.0.1:11434 --models gemma3:12b --suite al
 | :--- | :--- | :--- |
 | **MCP & GBNF Schemas** | `llama-server` crashes or locks out keys on missing `type`, `{"not": {}}`, `anyOf` nullable, `$defs`/`$ref`, `type: ["string", "null"]`, or nested `{"type": "object", "properties": {}}` | Sanitizes schemas and opens empty nested object properties (`additionalProperties: true`) before forwarding upstream |
 | **Turn-2 History & Content Parts** | Ollama HTTP 400 on object `arguments` in history; strict Jinja templates rejecting orphaned `role: "tool"` or consecutive `user` turns; clients like Continue sending text-only OpenAI content-part arrays `[{"type": "text", "text": "..."}]` | Normalizes historical `arguments` to JSON strings, links missing `tool_call_id`s, rescues orphaned tool outputs, merges consecutive roles, and flattens text-only content-part arrays (preserving multimodal `image_url` parts) |
-| **Unsupported Native `tools`** | Models/templates that return HTTP 400 (`does not support tools`, `unable to generate parser for this template`) or silently ignore `tools` (`gemma3`, `deepseek-r1`, `phi4-mini`, `Mistral-7B-Instruct-v0.3` GGUF) | Automatically switches to compact `<tool_call>` prompt-tools mode and caches the fallback per model |
-| **Leaked Inline & Parallel Calls** | Local models emit `<tool_call>...</tool_call>`, nested XML `<name>...</name><arguments>...</arguments>`, `<function name="..." arguments='...'/>`, `<function=name>{...}</function>`, `[TOOL_CALLS]`, `tool_name[ARGS]{...}`, fenced JSON, or bare JSON in `content` / `reasoning_content` | Extracts single and parallel calls into spec-compliant OpenAI `tool_calls` with `finish_reason: "tool_calls"` |
+| **Unsupported Native `tools` & Turn-2 Loops** | Models/templates that return HTTP 400 (`does not support tools`, `unable to generate parser for this template`), silently ignore `tools`, or infinitely re-call a tool after `<tool_result>` (`gemma3`, `deepseek-r1`, `phi4-mini`, `Mistral-7B-Instruct-v0.3` GGUF) | Automatically switches to compact `<tool_call>` prompt-tools mode with explicit post-`<tool_result>` stop guidance and caches the fallback per model |
+| **Leaked Inline & Parallel Calls** | Local models emit `<tool_call>...</tool_call>`, nested XML `<name>...</name><arguments>...</arguments>`, `<function name="..." arguments='...'/>`, `<function=name>{...}</function>`, `[TOOL_CALLS]`, `tool_name[ARGS]{...}`, fenced ```` ```tool_call ````/```` ```json ````, or bare JSON in `content` / `reasoning_content` | Extracts single and parallel calls into spec-compliant OpenAI `tool_calls` with `finish_reason: "tool_calls"` |
 | **Malformed JSON & Python Dicts** | Trailing commas, unescaped newlines or inner quotes in code strings, truncated braces, double-encoded JSON, Python single-quoted dicts, mixed JSON `true`/`false`/`null` + single quotes | Zero-dependency deterministic JSON repair, optional-`null` stripping, nested-args unwrapping, and scalar type coercion (`"42"` -> `42`, `"false"` -> `false`) |
 | **Upstream HTTP 500 Parse Crashes** | Local servers return HTTP 500 when a model emits invalid JSON inside a native tool call | Catches retryable backend parser 500s and runs a 1-shot RFC-8259 self-healing retry |
 | **Streaming Drops** | Local backends drop or corrupt `tool_calls` delta chunks on `stream: true` | Unstreams tool requests upstream, repairs cleanly, and re-emits valid OpenAI SSE chunks |
@@ -289,14 +331,16 @@ callbrace bench --upstream http://127.0.0.1:11434 --models gemma3:12b --suite al
 
 ## What CallBrace Intentionally Does NOT Fix
 
-CallBrace is a **protocol repair layer**, not a benchmark cheat. The remaining **15/840 failures (1.8%)** across the 28 tested `core` runs are genuine model reasoning mistakes that a proxy should never mask:
+CallBrace is a **protocol repair layer**, not a benchmark cheat. The remaining **15/840 failures (1.8%)** on `core` and **8/96 failures (8.3%)** on `mcp-hard` are genuine model reasoning mistakes that a proxy should never mask:
 
-- **Tool hallucinations on general-knowledge questions** (`select_05_negative_no_tool`): `llama3.1:8b`, `llama3.2:3b`, `Meta-Llama-3.1-8B-Instruct-GGUF`, and `Mistral-7B-Instruct-v0.3-GGUF` occasionally invent an `http_request` call instead of answering in plain text.
-- **Wrong tool choice or prose refusal**: `qwen2.5:3b` and `ministral-3:8b` sometimes call `list_dir` instead of `read_file`/`grep_search`, or answer in prose instead of calling a tool.
-- **Truncated string content**: `llama3.2:3b` and `Meta-Llama-3.1-8B-Instruct-GGUF` occasionally truncate code strings mid-token (`"msg = "`).
-- **Wrong argument value**: `DeepSeek-R1-Distill-Qwen-7B-GGUF` passed an incorrect regex pattern on `basic_03` and wrapped an enum string in extra quotes on `select_03`.
+- **Tool hallucinations on general-knowledge or already-answered Turn-3 questions:** Models like `llama3.1:8b`, `llama3.2:3b`, and `mistral:7b` occasionally invent a redundant tool call instead of answering in plain text.
+- **Wrong tool choice, missing parallel call, or prose refusal:** Smaller models sometimes call `list_dir` instead of `read_file`/`grep_search`, emit only one of two requested parallel calls, or answer in prose instead of calling a tool.
+- **Truncated string content:** `llama3.2:3b` and `Meta-Llama-3.1-8B-Instruct-GGUF` occasionally truncate code strings mid-token (`"msg = "`).
+- **Wrong argument value:** `DeepSeek-R1-Distill-Qwen-7B-GGUF` passed an incorrect regex pattern on `basic_03` and wrapped an enum string in extra quotes on `select_03`.
 
-## Running Tests
+## Changelog & Tests
+
+See [`CHANGELOG.md`](CHANGELOG.md) for the full release history.
 
 ```bash
 python -m unittest discover -s tests -v

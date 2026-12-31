@@ -207,7 +207,7 @@ DEPLOY_SERVICE = _fn(
 )
 
 
-def get_bench_cases() -> list[BenchCase]:
+def get_bench_cases(suite: str = "core") -> list[BenchCase]:
     """Return the full 30-case benchmark suite."""
     cases: list[BenchCase] = [
         # --- 1. basic_agent (5) ---
@@ -748,4 +748,12 @@ def get_bench_cases() -> list[BenchCase]:
             arg_substrings={"write_file": {"path": "notes.txt", "content": "Проверка"}},
         ),
     ]
-    return cases
+    if suite == "core":
+        return cases
+    from .mcp_hard import get_mcp_hard_cases
+    hard = get_mcp_hard_cases(BenchCase)
+    if suite == "mcp-hard":
+        return hard
+    if suite == "all":
+        return cases + hard
+    raise ValueError(f"Unknown benchmark suite: {suite!r} (expected 'core', 'mcp-hard', or 'all')")

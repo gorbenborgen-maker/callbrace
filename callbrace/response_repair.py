@@ -41,7 +41,7 @@ _XML_CHILD_TAG_RE = re.compile(
     re.DOTALL,
 )
 _EMPTY_FENCE_RE = re.compile(r"```[A-Za-z0-9_-]*\s*```", re.DOTALL)
-_CODE_BLOCK_RE = re.compile(r"```(?:json|JSON)?\s*\n(.*?)\n\s*```", re.DOTALL)
+_CODE_BLOCK_RE = re.compile(r"```[a-zA-Z0-9_-]*[ \t]*\r?\n(.*?)\r?\n?[ \t]*```", re.DOTALL)
 
 
 def _index_tools(tools: list[dict[str, Any]] | None) -> dict[str, dict[str, Any]]:
@@ -716,23 +716,29 @@ def _extract_inline_tool_calls(
             rules.append(f"resp_extract_mistral_args_call_{source_tag}")
             return args_calls, remaining, rules
 
-    # 3. Fenced ```json ... ``` blocks containing one or more tool call objects
+    # 3. Fenced ```...``` blocks (```json, ```tool_call, ```tool, plain ```) containing tool calls
+    matched_spans: list[tuple[int, int]] = []
     for m in _CODE_BLOCK_RE.finditer(cleaned):
         block = m.group(1)
-        multi = _extract_multiple_json_calls(
+        block_calls = _extract_multiple_json_calls(
             block, known_tools, allow_fuzzy, allow_bare_args_infer=True
         )
-        if multi:
-            extracted.extend(multi)
-        else:
+        if not block_calls:
             parsed, _ = repair_json_object(block)
-            extracted.extend(
-                _extract_candidate_dict_as_calls(
-                    parsed, known_tools, allow_fuzzy, allow_bare_args_infer=True
-                )
+            block_calls = _extract_candidate_dict_as_calls(
+                parsed, known_tools, allow_fuzzy, allow_bare_args_infer=True
             )
+        if block_calls:
+            extracted.extend(block_calls)
+            matched_spans.append(m.span())
     if extracted:
-        cleaned = _CODE_BLOCK_RE.sub("", cleaned).strip()
+        parts: list[str] = []
+        last_end = 0
+        for start, end in matched_spans:
+            parts.append(cleaned[last_end:start])
+            last_end = end
+        parts.append(cleaned[last_end:])
+        cleaned = "".join(parts).strip()
         rules.append(f"resp_extract_fenced_tool_call_{source_tag}")
         return extracted, cleaned, rules
 

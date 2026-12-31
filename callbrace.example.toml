@@ -1,0 +1,40 @@
+# CallBrace v2.0 configuration (multi-backend router + per-model overrides)
+# Start with: callbrace serve --config callbrace.example.toml --trace
+
+[server]
+host = "127.0.0.1"
+port = 8787
+upstream = "http://127.0.0.1:11434"   # default fallback backend (Ollama)
+timeout = 300.0
+trace = false
+trace_history_size = 100
+
+[repairs]
+max_retries = 1
+sanitize_schemas = true
+normalize_requests = true
+repair_responses = true
+extract_inline_calls = true
+coerce_types = true
+fuzzy_tool_names = true
+unstream_tools = true
+force_prompt_tools = false
+
+# Named backends: call with "<backend>/<model>", e.g. "lmstudio/gemma-3-12b-it"
+[backends.ollama]
+url = "http://127.0.0.1:11434"
+
+[backends.llamacpp]
+url = "http://127.0.0.1:8080"
+
+[backends.lmstudio]
+url = "http://127.0.0.1:1234"
+
+# Optional per-model overrides (glob patterns supported)
+[models."gemma-3-*"]
+backend = "lmstudio"
+prompt_tools = true
+
+[models."deepseek-r1*"]
+prompt_tools = true
+max_retries = 1

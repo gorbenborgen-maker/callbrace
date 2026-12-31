@@ -1,0 +1,346 @@
+"""Self-contained zero-CDN local Web Inspector UI served at /_callbrace/ui."""
+
+from __future__ import annotations
+
+from . import __version__
+
+
+def render_inspector_html() -> str:
+    """Return the standalone dark-theme HTML/CSS/JS live inspector page."""
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>CallBrace v{__version__} — Live Inspector</title>
+  <style>
+    :root {{
+      --bg: #0d1117;
+      --panel: #161b22;
+      --panel-2: #1c222b;
+      --border: #30363d;
+      --text: #e6edf3;
+      --muted: #8b949e;
+      --green: #3fb950;
+      --cyan: #58a6ff;
+      --yellow: #d29922;
+      --red: #f85149;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    }}
+    * {{ box-sizing: border-box; }}
+    body {{
+      margin: 0;
+      background: var(--bg);
+      color: var(--text);
+      font-family: var(--sans);
+      font-size: 14px;
+      line-height: 1.5;
+    }}
+    header {{
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding: 14px 22px;
+      border-bottom: 1px solid var(--border);
+      background: var(--panel);
+      position: sticky;
+      top: 0;
+      z-index: 10;
+    }}
+    .brand {{
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-weight: 700;
+      font-size: 16px;
+    }}
+    .badge {{
+      display: inline-block;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-family: var(--mono);
+      font-weight: 600;
+      border: 1px solid var(--border);
+      background: var(--panel-2);
+      color: var(--cyan);
+    }}
+    .controls {{
+      display: flex;
+      gap: 8px;
+      align-items: center;
+      flex-wrap: wrap;
+    }}
+    button, input[type="text"] {{
+      background: var(--panel-2);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 6px 10px;
+      font-size: 13px;
+    }}
+    button {{ cursor: pointer; }}
+    button:hover {{ border-color: var(--cyan); }}
+    label {{ color: var(--muted); font-size: 13px; display: flex; align-items: center; gap: 5px; cursor: pointer; }}
+    main {{ max-width: 1280px; margin: 0 auto; padding: 18px 22px 40px; }}
+    .kpis {{
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+      gap: 12px;
+      margin-bottom: 18px;
+    }}
+    .kpi {{
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 12px 14px;
+    }}
+    .kpi-label {{ color: var(--muted); font-size: 12px; }}
+    .kpi-val {{ font-size: 24px; font-weight: 700; font-family: var(--mono); margin-top: 2px; }}
+    .c-green {{ color: var(--green); }}
+    .c-cyan {{ color: var(--cyan); }}
+    .c-yellow {{ color: var(--yellow); }}
+    .c-red {{ color: var(--red); }}
+    .section-title {{
+      font-size: 13px;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--muted);
+      margin: 18px 0 8px;
+    }}
+    .rules-bar {{
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-bottom: 14px;
+    }}
+    .rule-chip {{
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 4px 10px;
+      font-family: var(--mono);
+      font-size: 12px;
+    }}
+    .rule-chip span {{ color: var(--cyan); font-weight: 700; margin-left: 6px; }}
+    .trace-list {{ display: flex; flex-direction: column; gap: 10px; }}
+    .trace-card {{
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      overflow: hidden;
+    }}
+    .trace-head {{
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding: 10px 14px;
+      cursor: pointer;
+      gap: 10px;
+      flex-wrap: wrap;
+    }}
+    .trace-head:hover {{ background: var(--panel-2); }}
+    .trace-meta {{ display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-family: var(--mono); font-size: 12px; }}
+    .pill {{
+      padding: 2px 7px;
+      border-radius: 4px;
+      font-size: 11px;
+      font-weight: 700;
+      text-transform: uppercase;
+    }}
+    .pill-clean {{ background: rgba(63,185,80,0.15); color: var(--green); }}
+    .pill-repaired {{ background: rgba(88,166,255,0.15); color: var(--cyan); }}
+    .pill-retried {{ background: rgba(210,153,34,0.18); color: var(--yellow); }}
+    .pill-error {{ background: rgba(248,81,73,0.18); color: var(--red); }}
+    .trace-body {{
+      display: none;
+      border-top: 1px solid var(--border);
+      padding: 12px 14px;
+      background: #0b0f14;
+    }}
+    .trace-card.open .trace-body {{ display: block; }}
+    .diff-grid {{
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 12px;
+      margin-top: 10px;
+    }}
+    @media (max-width: 820px) {{ .diff-grid {{ grid-template-columns: 1fr; }} }}
+    .diff-pane {{
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 10px;
+      overflow: hidden;
+    }}
+    .diff-pane h4 {{
+      margin: 0 0 6px;
+      font-size: 12px;
+      color: var(--muted);
+      font-family: var(--mono);
+    }}
+    pre {{
+      margin: 0;
+      font-family: var(--mono);
+      font-size: 12px;
+      white-space: pre-wrap;
+      word-break: break-word;
+      max-height: 280px;
+      overflow-y: auto;
+    }}
+    .empty {{
+      text-align: center;
+      color: var(--muted);
+      padding: 36px 16px;
+      border: 1px dashed var(--border);
+      border-radius: 8px;
+    }}
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <span>CallBrace</span>
+      <span class="badge">v{__version__}</span>
+      <span class="badge" id="statusBadge">LIVE</span>
+    </div>
+    <div class="controls">
+      <input type="text" id="modelFilter" placeholder="Filter model..." />
+      <label><input type="checkbox" id="repairedOnly" /> Repaired only</label>
+      <button id="pauseBtn">Pause</button>
+      <button id="clearBtn">Clear</button>
+    </div>
+  </header>
+
+  <main>
+    <div class="kpis">
+      <div class="kpi"><div class="kpi-label">Total Requests</div><div class="kpi-val" id="kTotal">0</div></div>
+      <div class="kpi"><div class="kpi-label">Repaired</div><div class="kpi-val c-cyan" id="kRepaired">0</div></div>
+      <div class="kpi"><div class="kpi-label">Clean Passes</div><div class="kpi-val c-green" id="kClean">0</div></div>
+      <div class="kpi"><div class="kpi-label">Retry Recoveries</div><div class="kpi-val c-yellow" id="kRetries">0</div></div>
+      <div class="kpi"><div class="kpi-label">Upstream Errors</div><div class="kpi-val c-red" id="kErrors">0</div></div>
+      <div class="kpi"><div class="kpi-label">Backends</div><div class="kpi-val" id="kBackends">1</div></div>
+    </div>
+
+    <div class="section-title">Repair Rules Fired</div>
+    <div class="rules-bar" id="rulesBar"><span class="rule-chip">No rules fired yet</span></div>
+
+    <div class="section-title">Recent Traces (click row to inspect Raw vs Repaired)</div>
+    <div class="trace-list" id="traceList">
+      <div class="empty">Waiting for requests on /v1/chat/completions...</div>
+    </div>
+  </main>
+
+  <script>
+    let paused = false;
+    const openIds = new Set();
+
+    function esc(s) {{
+      return String(s || "").replace(/[&<>"]/g, c => ({{"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}})[c]);
+    }}
+
+    async function refresh() {{
+      if (paused) return;
+      try {{
+        const model = document.getElementById("modelFilter").value.trim();
+        const repairedOnly = document.getElementById("repairedOnly").checked;
+        const qs = new URLSearchParams({{ limit: "50" }});
+        if (model) qs.set("model", model);
+        if (repairedOnly) qs.set("repaired_only", "true");
+
+        const [statsRes, tracesRes, routesRes] = await Promise.all([
+          fetch("/_callbrace/stats"),
+          fetch("/_callbrace/traces?" + qs.toString()),
+          fetch("/_callbrace/routes"),
+        ]);
+        const stats = await statsRes.json();
+        const traces = await tracesRes.json();
+        const routes = await routesRes.json();
+
+        document.getElementById("kTotal").textContent = stats.total_requests ?? 0;
+        document.getElementById("kRepaired").textContent = stats.repaired_requests ?? 0;
+        document.getElementById("kClean").textContent = stats.clean_passes ?? 0;
+        document.getElementById("kRetries").textContent = stats.retry_recoveries ?? 0;
+        document.getElementById("kErrors").textContent = stats.upstream_errors ?? 0;
+        const backendCount = Object.keys(routes.backends || {{}}).length || 1;
+        document.getElementById("kBackends").textContent = backendCount;
+
+        const rules = stats.rules_applied || {{}};
+        const ruleKeys = Object.keys(rules);
+        document.getElementById("rulesBar").innerHTML = ruleKeys.length
+          ? ruleKeys.map(k => `<div class="rule-chip">${{esc(k)}}<span>${{rules[k]}}</span></div>`).join("")
+          : '<span class="rule-chip">No rules fired yet</span>';
+
+        const list = document.getElementById("traceList");
+        if (!traces.traces || !traces.traces.length) {{
+          list.innerHTML = '<div class="empty">No matching traces yet.</div>';
+          return;
+        }}
+        list.innerHTML = traces.traces.map(t => {{
+          const isOpen = openIds.has(t.id) ? " open" : "";
+          const rulesHtml = (t.rules && t.rules.length)
+            ? t.rules.map(r => `<span class="badge">${{esc(r)}}</span>`).join(" ")
+            : '<span style="color:var(--muted)">clean pass</span>';
+          return `
+            <div class="trace-card${{isOpen}}" data-id="${{esc(t.id)}}">
+              <div class="trace-head" onclick="toggleCard('${{esc(t.id)}}')">
+                <div class="trace-meta">
+                  <span class="pill pill-${{esc(t.outcome)}}">${{esc(t.outcome)}}</span>
+                  <strong>${{esc(t.model)}}</strong>
+                  <span style="color:var(--muted)">via ${{esc(t.backend)}}</span>
+                  <span style="color:var(--muted)">HTTP ${{t.status_code}}</span>
+                  <span style="color:var(--muted)">${{t.latency_ms}}ms</span>
+                </div>
+                <div class="trace-meta">
+                  <span>${{esc(t.time_str)}}</span>
+                  <span style="color:var(--muted)">${{esc(t.id)}}</span>
+                </div>
+              </div>
+              <div class="trace-body">
+                <div>${{rulesHtml}}</div>
+                <div class="diff-grid">
+                  <div class="diff-pane">
+                    <h4>Raw Upstream Output</h4>
+                    <pre>${{esc(t.raw_preview || "(identical / streaming passthrough)")}}</pre>
+                  </div>
+                  <div class="diff-pane">
+                    <h4>Repaired Agent Output</h4>
+                    <pre>${{esc(t.repaired_preview || "(none)")}}</pre>
+                  </div>
+                </div>
+              </div>
+            </div>
+          `;
+        }}).join("");
+      }} catch (e) {{
+        document.getElementById("statusBadge").textContent = "OFFLINE";
+      }}
+    }}
+
+    function toggleCard(id) {{
+      if (openIds.has(id)) openIds.delete(id); else openIds.add(id);
+      const el = document.querySelector(`.trace-card[data-id="${{id}}"]`);
+      if (el) el.classList.toggle("open");
+    }}
+
+    document.getElementById("pauseBtn").onclick = () => {{
+      paused = !paused;
+      document.getElementById("pauseBtn").textContent = paused ? "Resume" : "Pause";
+      document.getElementById("statusBadge").textContent = paused ? "PAUSED" : "LIVE";
+      if (!paused) refresh();
+    }};
+    document.getElementById("clearBtn").onclick = async () => {{
+      await fetch("/_callbrace/traces", {{ method: "DELETE" }});
+      openIds.clear();
+      refresh();
+    }};
+    document.getElementById("modelFilter").oninput = refresh;
+    document.getElementById("repairedOnly").onchange = refresh;
+
+    refresh();
+    setInterval(refresh, 2000);
+  </script>
+</body>
+</html>
+"""

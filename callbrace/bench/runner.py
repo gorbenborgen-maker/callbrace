@@ -326,6 +326,7 @@ async def run_benchmark(
     *,
     upstream_url: str,
     models: list[str],
+    suite: str = "core",
     categories: list[str] | None = None,
     limit: int | None = None,
     temperature: float = 0.0,
@@ -337,7 +338,7 @@ async def run_benchmark(
 ) -> dict[str, Any]:
     """Run the benchmark suite DIRECT vs THROUGH CALLBRACE for each model."""
     console = Console()
-    cases = get_bench_cases()
+    cases = get_bench_cases(suite=suite)
     if categories:
         allowed = set(categories)
         cases = [c for c in cases if c.category in allowed]
@@ -353,6 +354,7 @@ async def run_benchmark(
 
     all_results: dict[str, Any] = {
         "upstream": cfg.normalized_upstream,
+        "suite": suite,
         "total_cases": len(cases),
         "temperature": temperature,
         "max_tokens": max_tokens,

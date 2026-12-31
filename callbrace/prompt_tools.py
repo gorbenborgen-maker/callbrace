@@ -109,13 +109,16 @@ def convert_payload_to_prompt_tools(payload: dict[str, Any]) -> dict[str, Any]:
         "You have access to the following tools (JSON Schema definitions):\n"
         f"{catalog}\n\n"
         "RULES:\n"
-        "1. If the user's request requires calling a tool, respond ONLY with one or more "
+        "1. If the user's request requires calling a tool whose result is NOT yet in the conversation, "
+        "respond ONLY with one or more "
         "<tool_call>{\"name\": \"<tool_name>\", \"arguments\": {<valid JSON args>}}</tool_call> "
         "blocks and no surrounding prose.\n"
         "2. All keys and string values inside arguments MUST use strict double-quoted JSON.\n"
-        "3. If the user asks a general knowledge question that does NOT require any tool, "
+        "3. Once a <tool_result> has been provided that answers the user's request, "
+        "respond directly to the user in plain text and DO NOT call the same tool again.\n"
+        "4. If the user asks a general knowledge question that does NOT require any tool, "
         "answer normally in plain text without emitting <tool_call>.\n"
-        "4. Keep any internal reasoning very brief (1-2 sentences) and emit the <tool_call> block directly."
+        "5. Keep any internal reasoning very brief (1-2 sentences)."
     )
 
     # Flatten any historical tool_calls / role="tool" messages so non-tool templates accept them
@@ -154,7 +157,17 @@ def convert_payload_to_prompt_tools(payload: dict[str, Any]) -> dict[str, Any]:
             content = msg.get("content", "")
             if not isinstance(content, str):
                 content = json.dumps(content, ensure_ascii=False)
-            flattened.append({"role": "user", "content": f"<tool_result>\n{content}\n</tool_result>"})
+            tool_name = msg.get("name")
+            header = f"<tool_result name=\"{tool_name}\">" if tool_name else "<tool_result>"
+            flattened.append(
+                {
+                    "role": "user",
+                    "content": (
+                        f"{header}\n{content}\n</tool_result>\n"
+                        "If this tool result already answers the user's request, reply in plain text now without calling the same tool again."
+                    ),
+                }
+            )
         else:
             cleaned_msg = {"role": role, "content": _content_to_text(msg.get("content"))}
             flattened.append(cleaned_msg)

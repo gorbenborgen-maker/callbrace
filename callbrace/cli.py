@@ -1,20 +1,22 @@
-"""Command-line interface for CallBrace (`serve`, `bench`, `check`)."""
+"""Command-line interface for CallBrace (`serve`, `bench`, `check`, `init-config`)."""
 
 from __future__ import annotations
 
 import argparse
 import asyncio
 import logging
+import os
 import sys
 from pathlib import Path
 
 import httpx
 import uvicorn
 from rich.console import Console
+from rich.table import Table
 
 from . import __version__
 from .bench.runner import run_benchmark_sync
-from .config import ProxyConfig
+from .config import EXAMPLE_CONFIG_TOML, ProxyConfig, load_config_from_toml
 from .proxy import create_app
 
 
@@ -49,6 +51,104 @@ async def _run_check(upstream: str, api_key: str | None) -> int:
         return 1
 
 
+def _ollama_context_hint(urls: list[str]) -> str | None:
+    if not any(":11434" in u for u in urls):
+        return None
+    raw = os.environ.get("OLLAMA_CONTEXT_LENGTH", "").strip()
+    if not raw:
+        return (
+            "Tip: OLLAMA_CONTEXT_LENGTH is not set (Ollama defaults to 4096, which truncates large MCP tool schemas). "
+            "Recommended: set OLLAMA_CONTEXT_LENGTH=32768."
+        )
+    try:
+        val = int(raw)
+        if val < 16384:
+            return f"Tip: OLLAMA_CONTEXT_LENGTH={val} is low for MCP coding agents; 32768 is recommended."
+    except ValueError:
+        return f"Tip: OLLAMA_CONTEXT_LENGTH={raw!r} is not an integer; 32768 is recommended."
+    return None
+
+
+async def _probe_backend(
+    name: str,
+    url: str,
+    api_key: str | None,
+    transport: httpx.AsyncBaseTransport | None = None,
+) -> dict[str, object]:
+    headers = {"authorization": f"Bearer {api_key}"} if api_key else {}
+    kwargs: dict[str, object] = {
+        "base_url": url.rstrip("/"),
+        "timeout": 5.0,
+        "headers": headers,
+    }
+    if transport is not None:
+        kwargs["transport"] = transport
+    try:
+        async with httpx.AsyncClient(**kwargs) as client:
+            resp = await client.get("/v1/models")
+            if resp.status_code != 200:
+                return {"name": name, "url": url, "online": False, "models": [], "detail": f"HTTP {resp.status_code}"}
+            data = resp.json()
+            models = [m.get("id", "?") for m in data.get("data", []) if isinstance(m, dict)]
+            return {"name": name, "url": url, "online": True, "models": models, "detail": "OK"}
+    except Exception as exc:
+        return {"name": name, "url": url, "online": False, "models": [], "detail": type(exc).__name__}
+
+
+async def _run_check_config(
+    config_path: str,
+    console: Console | None = None,
+    transports: dict[str, httpx.AsyncBaseTransport] | None = None,
+) -> int:
+    console = console or Console()
+    cfg = load_config_from_toml(config_path)
+    targets: list[tuple[str, str, str | None]] = []
+    if cfg.backends:
+        for name, b in cfg.backends.items():
+            targets.append((name, b.normalized_url, b.api_key or cfg.api_key))
+    else:
+        targets.append(("default", cfg.normalized_upstream, cfg.api_key))
+
+    console.print(f"[bold]CallBrace Check v{__version__}[/bold] -> config [cyan]{config_path}[/cyan]")
+    results = await asyncio.gather(
+        *[
+            _probe_backend(
+                name,
+                url,
+                key,
+                transport=(transports or {}).get(name),
+            )
+            for name, url, key in targets
+        ]
+    )
+
+    table = Table(show_header=True, header_style="bold")
+    table.add_column("Backend")
+    table.add_column("URL")
+    table.add_column("Status")
+    table.add_column("Models", justify="right")
+    table.add_column("Sample")
+
+    online_count = 0
+    for r in results:
+        models = r["models"]
+        assert isinstance(models, list)
+        if r["online"]:
+            online_count += 1
+            status = "[green]ONLINE[/green]"
+            sample = ", ".join(str(m) for m in models[:2]) if models else "(none)"
+        else:
+            status = f"[yellow]OFFLINE ({r['detail']})[/yellow]"
+            sample = "-"
+        table.add_row(str(r["name"]), str(r["url"]), status, str(len(models)), sample)
+
+    console.print(table)
+    hint = _ollama_context_hint([url for _, url, _ in targets])
+    if hint:
+        console.print(f"[yellow]{hint}[/yellow]")
+    return 0 if online_count > 0 else 1
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="callbrace",
@@ -60,20 +160,27 @@ def build_parser() -> argparse.ArgumentParser:
     # serve
     p_serve = sub.add_parser("serve", help="Start the local CallBrace repair proxy.")
     p_serve.add_argument(
+        "--config",
+        default=None,
+        help="Optional path to callbrace.toml (multi-backend routing + per-model overrides)",
+    )
+    p_serve.add_argument(
         "--upstream",
-        default="http://127.0.0.1:11434",
+        default=None,
         help="Upstream OpenAI-compatible server URL (default: http://127.0.0.1:11434)",
     )
-    p_serve.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1)")
-    p_serve.add_argument("--port", type=int, default=8787, help="Bind port (default: 8787)")
-    p_serve.add_argument("--timeout", type=float, default=300.0, help="Upstream timeout in seconds")
-    p_serve.add_argument("--max-retries", type=int, default=1, help="Self-healing schema retries (default: 1)")
+    p_serve.add_argument("--host", default=None, help="Bind host (default: 127.0.0.1)")
+    p_serve.add_argument("--port", type=int, default=None, help="Bind port (default: 8787)")
+    p_serve.add_argument("--timeout", type=float, default=None, help="Upstream timeout in seconds")
+    p_serve.add_argument("--max-retries", type=int, default=None, help="Self-healing schema retries (default: 1)")
     p_serve.add_argument("--no-unstream-tools", action="store_true", help="Disable streaming tool-call bridge")
+    p_serve.add_argument("--force-prompt-tools", action="store_true", help="Force compact <tool_call> prompt mode for all models")
+    p_serve.add_argument("--trace", action="store_true", help="Print live Rich repair traces in the terminal")
     p_serve.add_argument("--api-key", default=None, help="Optional upstream Bearer API key")
     p_serve.add_argument("--quiet", action="store_true", help="Suppress per-request repair logs")
 
     # bench
-    p_bench = sub.add_parser("bench", help="Run 30-case Direct vs CallBrace benchmark.")
+    p_bench = sub.add_parser("bench", help="Run Direct vs CallBrace benchmark.")
     p_bench.add_argument(
         "--upstream",
         default="http://127.0.0.1:11434",
@@ -86,10 +193,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="One or more model IDs to benchmark (e.g. qwen3.5:9b mistral-small:24b)",
     )
     p_bench.add_argument(
+        "--suite",
+        choices=["core", "mcp-hard", "all"],
+        default="core",
+        help="Benchmark suite: core (30 cases), mcp-hard (12 hard MCP/client cases), or all (42 cases)",
+    )
+    p_bench.add_argument(
         "--categories",
         nargs="*",
         default=None,
-        help="Optional subset of categories (basic_agent, nested_json, mcp_quirky_schemas, multi_turn_history, multi_tool_select, tricky_strings)",
+        help="Optional subset of categories",
     )
     p_bench.add_argument("--limit", type=int, default=None, help="Run only first N cases")
     p_bench.add_argument("--temperature", type=float, default=0.0, help="Sampling temperature (default: 0.0)")
@@ -100,7 +213,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_bench.add_argument("--api-key", default=None, help="Optional upstream Bearer API key")
 
     # check
-    p_chk = sub.add_parser("check", help="Check upstream connectivity and list available models.")
+    p_chk = sub.add_parser("check", help="Check upstream or multi-backend callbrace.toml connectivity.")
+    p_chk.add_argument(
+        "--config",
+        default=None,
+        help="Optional path to callbrace.toml to probe all configured backends at once",
+    )
     p_chk.add_argument(
         "--upstream",
         default="http://127.0.0.1:11434",
@@ -108,7 +226,41 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_chk.add_argument("--api-key", default=None, help="Optional upstream Bearer API key")
 
+    # init-config
+    p_init = sub.add_parser("init-config", help="Write a starter callbrace.toml multi-backend config.")
+    p_init.add_argument("--out", default="callbrace.toml", help="Output file path (default: callbrace.toml)")
+    p_init.add_argument("--force", action="store_true", help="Overwrite existing config file")
+
     return parser
+
+
+def _build_serve_config(args: argparse.Namespace) -> ProxyConfig:
+    if args.config:
+        cfg = load_config_from_toml(args.config)
+    else:
+        cfg = ProxyConfig()
+
+    if args.upstream is not None:
+        cfg.upstream_url = args.upstream
+    if args.host is not None:
+        cfg.host = args.host
+    if args.port is not None:
+        cfg.port = args.port
+    if args.timeout is not None:
+        cfg.timeout = args.timeout
+    if args.max_retries is not None:
+        cfg.max_retries = args.max_retries
+    if args.no_unstream_tools:
+        cfg.unstream_tools = False
+    if args.force_prompt_tools:
+        cfg.force_prompt_tools = True
+    if args.trace:
+        cfg.trace = True
+    if args.api_key is not None:
+        cfg.api_key = args.api_key
+    if args.quiet:
+        cfg.log_repairs = False
+    return cfg
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -120,23 +272,18 @@ def main(argv: list[str] | None = None) -> None:
             level=logging.WARNING if args.quiet else logging.INFO,
             format="%(asctime)s [%(name)s] %(message)s",
         )
-        cfg = ProxyConfig(
-            upstream_url=args.upstream,
-            host=args.host,
-            port=args.port,
-            timeout=args.timeout,
-            max_retries=args.max_retries,
-            unstream_tools=not args.no_unstream_tools,
-            api_key=args.api_key,
-            log_repairs=not args.quiet,
-        )
+        cfg = _build_serve_config(args)
         app = create_app(cfg)
         console = Console()
         console.print(
             f"[bold green]CallBrace v{__version__}[/bold green] listening on "
-            f"[cyan]http://{cfg.host}:{cfg.port}/v1[/cyan] -> upstream [cyan]{cfg.normalized_upstream}[/cyan]"
+            f"[cyan]http://{cfg.host}:{cfg.port}/v1[/cyan] -> default [cyan]{cfg.normalized_upstream}[/cyan]"
         )
-        console.print(f"Live stats: [dim]http://{cfg.host}:{cfg.port}/_callbrace/stats[/dim]")
+        if cfg.backends:
+            routed = ", ".join(f"{k}={v.normalized_url}" for k, v in cfg.backends.items())
+            console.print(f"Routed backends: [cyan]{routed}[/cyan]")
+        console.print(f"Web Inspector: [cyan]http://{cfg.host}:{cfg.port}/_callbrace/ui[/cyan]")
+        console.print(f"Live stats:    [dim]http://{cfg.host}:{cfg.port}/_callbrace/stats[/dim]")
         uvicorn.run(app, host=cfg.host, port=cfg.port, log_level="warning" if args.quiet else "info")
         return
 
@@ -144,6 +291,7 @@ def main(argv: list[str] | None = None) -> None:
         run_benchmark_sync(
             upstream_url=args.upstream,
             models=args.models,
+            suite=args.suite,
             categories=args.categories,
             limit=args.limit,
             temperature=args.temperature,
@@ -156,8 +304,22 @@ def main(argv: list[str] | None = None) -> None:
         return
 
     if args.command == "check":
-        code = asyncio.run(_run_check(args.upstream, args.api_key))
+        if args.config:
+            code = asyncio.run(_run_check_config(args.config))
+        else:
+            code = asyncio.run(_run_check(args.upstream, args.api_key))
         sys.exit(code)
+
+    if args.command == "init-config":
+        out_path = Path(args.out)
+        console = Console()
+        if out_path.exists() and not args.force:
+            console.print(f"[red]File already exists:[/red] {out_path} (pass --force to overwrite)")
+            sys.exit(1)
+        out_path.write_text(EXAMPLE_CONFIG_TOML, encoding="utf-8")
+        console.print(f"[green]Wrote starter config[/green] -> {out_path}")
+        console.print(f"Run: [bold]callbrace serve --config {out_path} --trace[/bold]")
+        return
 
 
 if __name__ == "__main__":

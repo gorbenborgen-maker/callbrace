@@ -3,17 +3,19 @@
 from __future__ import annotations
 
 import copy
-import json
 import logging
+import time
 from contextlib import asynccontextmanager
 from typing import Any
 
 import httpx
-from fastapi import FastAPI, Request, Response
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi import FastAPI, Query, Request, Response
+from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
+from rich.console import Console
 
 from . import __version__
-from .config import ProxyConfig
+from .config import ProxyConfig, ResolvedRoute
+from .inspector_ui import render_inspector_html
 from .prompt_tools import (
     convert_payload_to_prompt_tools,
     is_no_tools_400,
@@ -24,8 +26,36 @@ from .response_repair import repair_chat_response
 from .schema_sanitizer import sanitize_tools
 from .sse import completion_to_sse_chunks
 from .stats import RepairStats
+from .traces import (
+    TraceStore,
+    build_trace_entry,
+    print_rich_trace,
+    summarize_message_preview,
+)
 
 logger = logging.getLogger("callbrace")
+
+class _QuietInternalAccessFilter(logging.Filter):
+    """Suppress noisy uvicorn access logs from Web Inspector polling and favicon requests."""
+
+    _MUTED_PREFIXES = (
+        '"GET /_callbrace/',
+        '"GET /favicon.ico',
+    )
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        try:
+            msg = record.getMessage()
+        except Exception:
+            return True
+        return not any(p in msg for p in self._MUTED_PREFIXES)
+
+
+def _install_quiet_access_filter() -> None:
+    access_logger = logging.getLogger("uvicorn.access")
+    if not any(isinstance(f, _QuietInternalAccessFilter) for f in access_logger.filters):
+        access_logger.addFilter(_QuietInternalAccessFilter())
+
 
 _UPSTREAM_TOOL_PARSE_MARKERS = (
     "invalid arguments in call to tool",
@@ -58,13 +88,14 @@ def _is_empty_response(resp_json: dict[str, Any]) -> bool:
     return (not has_content) and (not has_calls)
 
 
-def _build_upstream_headers(request: Request, config: ProxyConfig) -> dict[str, str]:
+def _build_upstream_headers(request: Request, route: ResolvedRoute) -> dict[str, str]:
     headers: dict[str, str] = {"content-type": "application/json"}
-    auth = request.headers.get("authorization")
-    if auth:
-        headers["authorization"] = auth
-    elif config.api_key:
-        headers["authorization"] = f"Bearer {config.api_key}"
+    if route.api_key:
+        headers["authorization"] = f"Bearer {route.api_key}"
+    else:
+        auth = request.headers.get("authorization")
+        if auth:
+            headers["authorization"] = auth
     return headers
 
 
@@ -121,7 +152,7 @@ def _build_retry_payload(
         instruction = (
             "Your previous tool call failed strict schema validation:\n"
             f"{err_lines}\n"
-            "Emit a corrected <tool_call>{\"name\": \"...\", \"arguments\": {...}}</tool_call> "
+            'Emit a corrected <tool_call>{"name": "...", "arguments": {...}}</tool_call> '
             "block now with concrete values matching the schema."
         )
     else:
@@ -196,23 +227,40 @@ def create_app(
     """Create and configure the CallBrace FastAPI application."""
     cfg = config or ProxyConfig()
     stats = RepairStats()
+    traces = TraceStore(maxlen=cfg.trace_history_size)
+    trace_console = Console() if cfg.trace else None
     prompt_tools_models: set[str] = set()
 
-    @asynccontextmanager
-    async def lifespan(app: FastAPI):
+    def _make_client(base_url: str, timeout: float) -> httpx.AsyncClient:
         client_kwargs: dict[str, Any] = {
-            "base_url": cfg.normalized_upstream,
-            "timeout": httpx.Timeout(cfg.timeout),
+            "base_url": base_url,
+            "timeout": httpx.Timeout(timeout),
         }
         if transport is not None:
             client_kwargs["transport"] = transport
-        app.state.http = httpx.AsyncClient(**client_kwargs)
+        return httpx.AsyncClient(**client_kwargs)
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        _install_quiet_access_filter()
+        clients: dict[str, httpx.AsyncClient] = {
+            "default": _make_client(cfg.normalized_upstream, cfg.timeout),
+        }
+        for name, target in cfg.backends.items():
+            clients[name] = _make_client(
+                target.normalized_url,
+                target.timeout if target.timeout is not None else cfg.timeout,
+            )
+        app.state.clients = clients
+        app.state.http = clients["default"]
         app.state.config = cfg
         app.state.stats = stats
+        app.state.traces = traces
         try:
             yield
         finally:
-            await app.state.http.aclose()
+            for cli in clients.values():
+                await cli.aclose()
 
     app = FastAPI(
         title="CallBrace",
@@ -221,20 +269,120 @@ def create_app(
         lifespan=lifespan,
     )
 
+    def _record_trace(**kwargs: Any) -> None:
+        entry = build_trace_entry(traces, **kwargs)
+        traces.add(entry)
+        if cfg.trace and trace_console is not None:
+            print_rich_trace(entry, trace_console)
+
     @app.get("/_callbrace/health")
     async def health() -> dict[str, Any]:
         return {
             "status": "ok",
             "version": __version__,
             "upstream": cfg.normalized_upstream,
+            "backends": {k: v.normalized_url for k, v in cfg.backends.items()},
         }
 
     @app.get("/_callbrace/stats")
     async def get_stats() -> dict[str, Any]:
         return stats.snapshot()
 
+    @app.get("/_callbrace/routes")
+    async def get_routes() -> dict[str, Any]:
+        return {
+            "default_upstream": cfg.normalized_upstream,
+            "backends": {
+                name: {
+                    "url": target.normalized_url,
+                    "strip_prefix": target.strip_prefix,
+                    "has_api_key": bool(target.api_key),
+                }
+                for name, target in cfg.backends.items()
+            },
+            "model_overrides": [
+                {
+                    "pattern": ov.pattern,
+                    "backend": ov.backend,
+                    "prompt_tools": ov.prompt_tools,
+                    "max_retries": ov.max_retries,
+                    "unstream_tools": ov.unstream_tools,
+                }
+                for ov in cfg.model_overrides
+            ],
+        }
+
+    @app.get("/_callbrace/traces")
+    async def get_traces(
+        limit: int = Query(default=50, ge=1, le=500),
+        model: str | None = Query(default=None),
+        repaired_only: bool = Query(default=False),
+    ) -> dict[str, Any]:
+        return {
+            "traces": traces.list_recent(limit=limit, model=model, repaired_only=repaired_only)
+        }
+
+    @app.delete("/_callbrace/traces")
+    async def clear_traces() -> dict[str, str]:
+        traces.clear()
+        return {"status": "cleared"}
+
+    @app.get("/_callbrace/ui", response_class=HTMLResponse)
+    async def inspector_ui() -> HTMLResponse:
+        return HTMLResponse(content=render_inspector_html(), status_code=200)
+
+    @app.get("/favicon.ico", include_in_schema=False)
+    async def favicon() -> Response:
+        return Response(status_code=204)
+
+    @app.get("/v1/models")
+    async def list_models(request: Request) -> Response:
+        clients: dict[str, httpx.AsyncClient] = request.app.state.clients
+        if not cfg.backends:
+            # Pure single-upstream pass-through
+            headers = {}
+            if "authorization" in request.headers:
+                headers["authorization"] = request.headers["authorization"]
+            elif cfg.api_key:
+                headers["authorization"] = f"Bearer {cfg.api_key}"
+            try:
+                resp = await clients["default"].get("/v1/models", headers=headers)
+                return Response(
+                    content=resp.content,
+                    status_code=resp.status_code,
+                    media_type=resp.headers.get("content-type", "application/json"),
+                )
+            except httpx.HTTPError as exc:
+                return JSONResponse(
+                    status_code=502,
+                    content={"error": {"message": f"Upstream error: {exc}", "type": "upstream_error"}},
+                )
+
+        # Aggregate models from all named backends with "<backend>/<model>" IDs
+        aggregated: list[dict[str, Any]] = []
+        for name, target in cfg.backends.items():
+            cli = clients.get(name)
+            if cli is None:
+                continue
+            headers = {"authorization": f"Bearer {target.api_key}"} if target.api_key else {}
+            try:
+                resp = await cli.get("/v1/models", headers=headers, timeout=5.0)
+                if resp.status_code == 200:
+                    data = resp.json()
+                    for item in data.get("data", []):
+                        if isinstance(item, dict) and item.get("id"):
+                            entry = copy.deepcopy(item)
+                            entry["id"] = f"{name}/{item['id']}" if target.strip_prefix else str(item["id"])
+                            entry["owned_by"] = entry.get("owned_by") or name
+                            aggregated.append(entry)
+            except Exception as exc:
+                logger.debug("Skipping unreachable backend '%s' during /v1/models: %s", name, exc)
+
+        return JSONResponse(content={"object": "list", "data": aggregated}, status_code=200)
+
     @app.post("/v1/chat/completions")
     async def chat_completions(request: Request) -> Response:
+        t0 = time.perf_counter()
         try:
             payload = await request.json()
         except Exception as exc:
@@ -250,11 +398,13 @@ def create_app(
             )
 
         model = str(payload.get("model", "unknown"))
+        route = cfg.resolve_route(model)
         client_wants_stream = bool(payload.get("stream", False))
         has_tools = bool(payload.get("tools"))
         applied_rules: list[str] = []
 
         upstream_payload = copy.deepcopy(payload)
+        upstream_payload["model"] = route.upstream_model
 
         # 1. Request-side schema sanitization
         if cfg.sanitize_schemas and has_tools:
@@ -271,26 +421,71 @@ def create_app(
             upstream_payload["messages"] = clean_msgs
             applied_rules.extend(req_rules)
 
-        headers = _build_upstream_headers(request, cfg)
-        client: httpx.AsyncClient = request.app.state.http
+        headers = _build_upstream_headers(request, route)
+        clients: dict[str, httpx.AsyncClient] = request.app.state.clients
+        client = clients.get(route.backend_name, clients["default"])
 
         # Fast streaming pass-through when there are no tools (or unstream_tools is disabled)
-        if client_wants_stream and (not has_tools or not cfg.unstream_tools):
+        if client_wants_stream and (not has_tools or not route.unstream_tools):
             upstream_req = client.build_request(
                 "POST", "/v1/chat/completions", json=upstream_payload, headers=headers
             )
-            upstream_resp = await client.send(upstream_req, stream=True)
+            try:
+                upstream_resp = await client.send(upstream_req, stream=True)
+            except httpx.HTTPError as exc:
+                latency_ms = (time.perf_counter() - t0) * 1000.0
+                stats.record(model=model, has_tools=has_tools, rules=applied_rules, upstream_error=True)
+                _record_trace(
+                    model=model,
+                    upstream_model=route.upstream_model,
+                    backend=route.backend_name,
+                    status_code=502,
+                    latency_ms=latency_ms,
+                    has_tools=has_tools,
+                    stream=True,
+                    rules=applied_rules,
+                    raw_preview=str(exc),
+                )
+                return JSONResponse(
+                    status_code=502,
+                    content={"error": {"message": f"Upstream connection error: {exc}", "type": "upstream_error"}},
+                )
+
             if upstream_resp.status_code >= 400:
                 body_bytes = await upstream_resp.aread()
                 await upstream_resp.aclose()
+                latency_ms = (time.perf_counter() - t0) * 1000.0
                 stats.record(model=model, has_tools=has_tools, rules=applied_rules, upstream_error=True)
+                _record_trace(
+                    model=model,
+                    upstream_model=route.upstream_model,
+                    backend=route.backend_name,
+                    status_code=upstream_resp.status_code,
+                    latency_ms=latency_ms,
+                    has_tools=has_tools,
+                    stream=True,
+                    rules=applied_rules,
+                    raw_preview=body_bytes.decode("utf-8", errors="replace")[:800],
+                )
                 return Response(
                     content=body_bytes,
                     status_code=upstream_resp.status_code,
                     media_type=upstream_resp.headers.get("content-type", "application/json"),
                 )
 
+            latency_ms = (time.perf_counter() - t0) * 1000.0
             stats.record(model=model, has_tools=has_tools, rules=applied_rules)
+            _record_trace(
+                model=model,
+                upstream_model=route.upstream_model,
+                backend=route.backend_name,
+                status_code=upstream_resp.status_code,
+                latency_ms=latency_ms,
+                has_tools=has_tools,
+                stream=True,
+                rules=applied_rules,
+                repaired_preview="(streaming passthrough)",
+            )
 
             async def _stream_passthrough():
                 try:
@@ -306,17 +501,26 @@ def create_app(
                 headers={
                     "X-CallBrace-Repaired": "true" if applied_rules else "false",
                     "X-CallBrace-Rules": ",".join(applied_rules),
+                    "X-CallBrace-Backend": route.backend_name,
                 },
             )
 
         # Non-streaming upstream call (including unstreamed tool-call bridge)
-        if client_wants_stream and has_tools and cfg.unstream_tools:
+        if client_wants_stream and has_tools and route.unstream_tools:
             upstream_payload["stream"] = False
             applied_rules.append("proxy_unstream_tool_bridge")
 
-        # Route known silent-drop models (e.g. deepseek-r1) or cached HTTP-400 models to prompt-tools
+        # Route forced, cached HTTP-400, or known silent-drop models to prompt-tools
         used_prompt_tools = False
-        if has_tools and (model in prompt_tools_models or should_default_prompt_tools(model)):
+        cache_key = f"{route.backend_name}:{route.upstream_model}"
+        auto_prompt_tools = (
+            route.prompt_tools_override is True
+            or (
+                route.prompt_tools_override is None
+                and (cache_key in prompt_tools_models or should_default_prompt_tools(route.upstream_model))
+            )
+        )
+        if has_tools and auto_prompt_tools:
             upstream_payload = convert_payload_to_prompt_tools(upstream_payload)
             applied_rules.append("proxy_prompt_tools_fallback")
             used_prompt_tools = True
@@ -326,7 +530,19 @@ def create_app(
                 "/v1/chat/completions", json=upstream_payload, headers=headers
             )
         except httpx.HTTPError as exc:
+            latency_ms = (time.perf_counter() - t0) * 1000.0
             stats.record(model=model, has_tools=has_tools, rules=applied_rules, upstream_error=True)
+            _record_trace(
+                model=model,
+                upstream_model=route.upstream_model,
+                backend=route.backend_name,
+                status_code=502,
+                latency_ms=latency_ms,
+                has_tools=has_tools,
+                stream=client_wants_stream,
+                rules=applied_rules,
+                raw_preview=str(exc),
+            )
             return JSONResponse(
                 status_code=502,
                 content={"error": {"message": f"Upstream connection error: {exc}", "type": "upstream_error"}},
@@ -334,6 +550,7 @@ def create_app(
 
         retried = False
         retry_succeeded = False
+        raw_preview_before_repair = ""
 
         # 2a. Automatic prompt-tools fallback if upstream returns HTTP 400 "does not support tools"
         if (
@@ -341,7 +558,8 @@ def create_app(
             and not used_prompt_tools
             and is_no_tools_400(upstream_resp.status_code, upstream_resp.text)
         ):
-            prompt_tools_models.add(model)
+            raw_preview_before_repair = f"HTTP {upstream_resp.status_code}: {upstream_resp.text[:500]}"
+            prompt_tools_models.add(cache_key)
             upstream_payload = convert_payload_to_prompt_tools(upstream_payload)
             applied_rules.append("proxy_prompt_tools_fallback")
             used_prompt_tools = True
@@ -350,19 +568,31 @@ def create_app(
                     "/v1/chat/completions", json=upstream_payload, headers=headers
                 )
             except httpx.HTTPError as exc:
+                latency_ms = (time.perf_counter() - t0) * 1000.0
                 stats.record(model=model, has_tools=has_tools, rules=applied_rules, upstream_error=True)
+                _record_trace(
+                    model=model,
+                    upstream_model=route.upstream_model,
+                    backend=route.backend_name,
+                    status_code=502,
+                    latency_ms=latency_ms,
+                    has_tools=has_tools,
+                    stream=client_wants_stream,
+                    rules=applied_rules,
+                    raw_preview=str(exc),
+                )
                 return JSONResponse(
                     status_code=502,
                     content={"error": {"message": f"Upstream connection error: {exc}", "type": "upstream_error"}},
                 )
 
         # 2b. Recover from upstream HTTP 500 caused by backend native tool-call JSON parser crash
-        # by bypassing the native parser via prompt-tools fallback for this request.
         if (
             has_tools
-            and cfg.max_retries > 0
+            and route.max_retries > 0
             and _is_retryable_tool_parse_500(upstream_resp.status_code, upstream_resp.text)
         ):
+            raw_preview_before_repair = f"HTTP {upstream_resp.status_code}: {upstream_resp.text[:500]}"
             retried = True
             retry_payload = _build_upstream_500_prompt_fallback_payload(
                 upstream_payload, upstream_resp.text
@@ -380,12 +610,25 @@ def create_app(
                 logger.debug("Upstream 500 prompt-fallback retry failed: %s", exc)
 
         if upstream_resp.status_code >= 400:
+            latency_ms = (time.perf_counter() - t0) * 1000.0
             stats.record(
                 model=model,
                 has_tools=has_tools,
                 rules=applied_rules,
                 retried=retried,
                 upstream_error=True,
+            )
+            _record_trace(
+                model=model,
+                upstream_model=route.upstream_model,
+                backend=route.backend_name,
+                status_code=upstream_resp.status_code,
+                latency_ms=latency_ms,
+                has_tools=has_tools,
+                stream=client_wants_stream,
+                rules=applied_rules,
+                retried=retried,
+                raw_preview=upstream_resp.text[:800],
             )
             return Response(
                 content=upstream_resp.content,
@@ -396,12 +639,27 @@ def create_app(
         try:
             resp_json = upstream_resp.json()
         except Exception:
+            latency_ms = (time.perf_counter() - t0) * 1000.0
             stats.record(model=model, has_tools=has_tools, rules=applied_rules, upstream_error=True)
+            _record_trace(
+                model=model,
+                upstream_model=route.upstream_model,
+                backend=route.backend_name,
+                status_code=upstream_resp.status_code,
+                latency_ms=latency_ms,
+                has_tools=has_tools,
+                stream=client_wants_stream,
+                rules=applied_rules,
+                raw_preview=upstream_resp.text[:800],
+            )
             return Response(
                 content=upstream_resp.content,
                 status_code=upstream_resp.status_code,
                 media_type=upstream_resp.headers.get("content-type", "application/json"),
             )
+
+        if not raw_preview_before_repair:
+            raw_preview_before_repair = summarize_message_preview(resp_json)
 
         # 3. Response-side repair + validation
         validation_errors: list[str] = []
@@ -417,7 +675,7 @@ def create_app(
             applied_rules.extend(resp_rules)
 
             # 3b. Recover from empty response (e.g. reasoning model exhausted max_tokens in <think>)
-            if _is_empty_response(resp_json) and cfg.max_retries > 0 and not retried:
+            if _is_empty_response(resp_json) and route.max_retries > 0 and not retried:
                 retried = True
                 empty_retry_payload = _build_empty_response_retry_payload(
                     upstream_payload, used_prompt_tools=used_prompt_tools
@@ -445,7 +703,7 @@ def create_app(
                     logger.debug("Empty response retry failed: %s", exc)
 
             # 4. Optional 1-shot self-healing retry if schema validation still fails
-            if validation_errors and cfg.max_retries > 0 and not retried:
+            if validation_errors and route.max_retries > 0 and not retried:
                 retried = True
                 retry_payload = _build_retry_payload(
                     upstream_payload,
@@ -478,7 +736,12 @@ def create_app(
                 except Exception as exc:
                     logger.debug("Retry call failed: %s", exc)
 
+        # Preserve requested model ID (including "<backend>/" prefix if client used one)
+        if isinstance(resp_json, dict) and route.upstream_model != model:
+            resp_json["model"] = model
+
         unique_rules = list(dict.fromkeys(applied_rules))
+        latency_ms = (time.perf_counter() - t0) * 1000.0
         stats.record(
             model=model,
             has_tools=has_tools,
@@ -486,14 +749,30 @@ def create_app(
             retried=retried,
             retry_succeeded=retry_succeeded,
         )
+        _record_trace(
+            model=model,
+            upstream_model=route.upstream_model,
+            backend=route.backend_name,
+            status_code=200,
+            latency_ms=latency_ms,
+            has_tools=has_tools,
+            stream=client_wants_stream,
+            rules=unique_rules,
+            retried=retried,
+            retry_succeeded=retry_succeeded,
+            validation_errors=validation_errors,
+            raw_preview=raw_preview_before_repair,
+            repaired_preview=summarize_message_preview(resp_json),
+        )
 
-        if cfg.log_repairs and unique_rules:
-            logger.info("Repaired [%s]: %s", model, ", ".join(unique_rules))
+        if cfg.log_repairs and unique_rules and not cfg.trace:
+            logger.info("Repaired [%s -> %s]: %s", model, route.backend_name, ", ".join(unique_rules))
 
         resp_headers = {
             "X-CallBrace-Repaired": "true" if unique_rules else "false",
             "X-CallBrace-Rules": ",".join(unique_rules),
             "X-CallBrace-Validation-Errors": str(len(validation_errors)),
+            "X-CallBrace-Backend": route.backend_name,
         }
 
         if client_wants_stream:
@@ -512,6 +791,8 @@ def create_app(
         headers = {}
         if "authorization" in request.headers:
             headers["authorization"] = request.headers["authorization"]
+        elif cfg.api_key:
+            headers["authorization"] = f"Bearer {cfg.api_key}"
         if "content-type" in request.headers:
             headers["content-type"] = request.headers["content-type"]
         body = await request.body()

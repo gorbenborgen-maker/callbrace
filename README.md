@@ -1,14 +1,21 @@
 # CallBrace
 
-Drop-in OpenAI-compatible repair proxy for local LLM tool calling and MCP schemas.
+Drop-in OpenAI-compatible repair proxy and multi-backend router for local LLM tool calling and MCP schemas.
 
-Sit CallBrace between your OpenAI-compatible coding agent (tested live with **OpenCode** and **Continue** in VS Code Agent mode) and your local inference server (tested live with **Ollama**, **`llama-server`**, and **LM Studio**; compatible with any OpenAI-style local backend) to catch and repair the protocol bugs that make local agents crash, return HTTP 400/500, or leak tool calls as raw text.
+Sit CallBrace between your OpenAI-compatible coding agent (tested live with **OpenCode** and **Continue** in VS Code Agent mode) and your local inference servers (tested live with **Ollama**, **`llama-server`**, and **LM Studio**; compatible with any OpenAI-style local backend) to catch and repair the protocol bugs that make local agents crash, return HTTP 400/500, or leak tool calls as raw text.
 
 100% local, zero telemetry, zero external LLM calls, MIT licensed.
 
-## Real-World Benchmark (28 Runs Across 3 Backends, 840 Cases)
+## What's New in v2.0.0
 
-Every number below was measured on a single local machine (**RTX 5080**, `temperature=0.0`, `max_tokens=1024`) using CallBrace's built-in 30-case agentic & MCP suite (6 categories: basic agent actions, nested JSON arguments, quirky MCP schemas, multi-turn tool histories, multi-tool & negative selection, and tricky code/regex escaping).
+- **Multi-Backend Router & `callbrace.toml`:** Route Ollama (`11434`), `llama-server` (`8080`), and LM Studio (`1234`) behind a single `http://127.0.0.1:8787/v1` endpoint using `<backend>/<model>` prefixes (e.g. `lmstudio/gemma-3-12b-it`), per-model glob overrides (`prompt_tools`, `max_retries`, `timeout`), and automatic `/v1/models` aggregation. Generate a starter config with `callbrace init-config`.
+- **Built-In Live Web Inspector (`/_callbrace/ui`) + CLI `--trace`:** Zero-CDN dark-mode web UI and Rich terminal panels showing every request, which repair rules fired, and a side-by-side diff of raw upstream output vs. repaired `tool_calls`.
+- **Hard MCP & Agent Benchmark Suite (`--suite mcp-hard`):** Adds 12 new real-world torture cases (Continue-style content-part arrays, deeply nested `$defs`/`$ref`+`anyOf`+empty-object MCP schemas, parallel multi-tool calls, and Turn-3 chains) alongside the original 30-case `--suite core`.
+- **Docker & PyPI Release Automation:** Non-root `Dockerfile` with healthcheck and GitHub Actions CI + PyPI Trusted Publisher workflow (`.github/workflows/publish.yml`).
+
+## Real-World Benchmark (`--suite core`, 28 Runs Across 3 Backends, 840 Cases)
+
+Every number below was measured on a single local machine (**RTX 5080**, `temperature=0.0`, `max_tokens=1024`) using CallBrace's built-in 30-case `core` agentic & MCP suite (6 categories: basic agent actions, nested JSON arguments, quirky MCP schemas, multi-turn tool histories, multi-tool & negative selection, and tricky code/regex escaping).
 
 - **Combined (28 runs, 840 cases):** `423/840 (50.4%)` Direct -> **`825/840 (98.2%)` CallBrace** (**+402 rescued, +47.9 pp**)
 - **Ollama (20 models, 600 cases):** `365/600 (60.8%)` Direct -> **`591/600 (98.5%)` CallBrace** (**+226 rescued, +37.7 pp**; 16/20 at 30/30, all 20 >= 90%)
@@ -65,6 +72,25 @@ Every number below was measured on a single local machine (**RTX 5080**, `temper
 | `gemma-3-12b-it` | 1/30 (3.3%) | **30/30 (100.0%)** | +96.7 pp |
 | **Total (2 models)** | **2/60 (3.3%)** | **60/60 (100.0%)** | **+96.7 pp** |
 
+## Hard MCP & Agent Benchmark (`--suite mcp-hard`, 8 Ollama Models, 96 Cases)
+
+![CallBrace Benchmark — mcp-hard (8 Ollama Models)](docs/assets/benchmark_mcp_hard_8.png)
+
+Tested on RTX 5080 (`temperature=0.0`, `max_tokens=1024`) across 12 harder real-world cases: deeply nested `$defs`/`$ref` + `anyOf` + empty-object MCP schemas, Continue-style content-part arrays, parallel multi-tool calls, broken Turn-3 histories, and negative no-tool Turn-3 checks.
+
+**Combined (`--suite mcp-hard`):** `38/96 (39.6%)` Direct -> **`88/96 (91.7%)` CallBrace** (**+50 rescued, +52.1 pp**; all 8 remaining misses are genuine model errors — refusals, prose replies, missing second parallel tool, or redundant Turn-3 calls).
+
+| Model | Direct | With CallBrace | Delta |
+| :--- | :---: | :---: | :---: |
+| `gemma3:12b` | 0/12 (0.0%) | **12/12 (100.0%)** | +100.0 pp |
+| `qwen2.5-coder:7b` | 1/12 (8.3%) | **11/12 (91.7%)** | +83.3 pp |
+| `qwen2.5-coder:14b` | 1/12 (8.3%) | **11/12 (91.7%)** | +83.3 pp |
+| `deepseek-r1:8b` | 1/12 (8.3%) | **10/12 (83.3%)** | +75.0 pp |
+| `qwen3:8b` | 9/12 (75.0%) | **12/12 (100.0%)** | +25.0 pp |
+| `gemma4:12b` | 9/12 (75.0%) | **12/12 (100.0%)** | +25.0 pp |
+| `llama3.1:8b` | 9/12 (75.0%) | **11/12 (91.7%)** | +16.7 pp |
+| `mistral:7b` | 8/12 (66.7%) | **9/12 (75.0%)** | +8.3 pp |
+
 ## Verified Live Coding Agents & Clients
 
 We only list clients we actually tested end-to-end on real workspaces:
@@ -72,7 +98,8 @@ We only list clients we actually tested end-to-end on real workspaces:
 | Client | Status | Verified Models & Observations |
 | :--- | :---: | :--- |
 | **OpenCode Desktop (v2)** | Verified | Tested with `gemma3:12b` (fails directly on Ollama with `does not support tools`), `qwen2.5-coder:7b`, and `deepseek-r1:8b`. All three invoked OpenCode's native `Glob` tool and summarized the workspace through CallBrace. |
-| **Continue (VS Code, Agent mode)** | Verified | Tested with `gemma3:12b` invoking Continue's native `ls` tool cleanly. Live testing caught Continue sending OpenAI content-part arrays (`[{"type": "text", "text": "..."}]`), which we fixed in `v1.0.1` (`req_flatten_text_content_parts`). |
+| **Continue (VS Code, Agent mode)** | Verified | Tested with `gemma3:12b` invoking Continue's native `ls` tool cleanly. Live testing caught Continue sending OpenAI content-part arrays (`[{"type": "text", "text": "..."}]`), fixed via `req_flatten_text_content_parts`. |
+| **Open WebUI (Docker, Native Function Calling)** | Verified | Tested with `ollama/gemma3:12b` via `http://host.docker.internal:8787/v1`. CallBrace sanitized Open WebUI's tool schema, executed `get_current_time`, and returned a clean Turn-2 answer (live testing also caught and fixed a Turn-2 `<tool_result>` repeat-call loop in `prompt_tools.py`). |
 | **Cline (VS Code)** | Known Upstream Blocker | Cline's `OpenAI Compatible` provider currently throws `Invalid URL` on `http://127.0.0.1` / `http://localhost` due to an upstream Cline URL validator bug ([cline/cline#11216](https://github.com/cline/cline/issues/11216)), unrelated to CallBrace. |
 
 ## Setup & Usage Guides
@@ -87,13 +114,18 @@ cd callbrace
 pip install -e .
 ```
 
+Or run via Docker:
+
+```bash
+docker build -t callbrace .
+docker run --rm -p 8787:8787 callbrace serve --host 0.0.0.0 --upstream http://host.docker.internal:11434
+```
+
 ### Step 2: Start Your Local Backend & CallBrace
 
-Pick the local server you already use, check connectivity, and launch CallBrace on port `8787`.
+#### Option A: Single Backend (Ollama, `llama-server`, or LM Studio)
 
-#### Option A: Ollama (default port `11434`)
-
-Coding agents send large system prompts and tool schemas, so set Ollama's default context length to at least `32768` before starting Ollama:
+For **Ollama** (set context length to `32768` first so coding agents don't truncate tool schemas):
 
 ```bash
 # Linux / macOS
@@ -101,43 +133,56 @@ export OLLAMA_CONTEXT_LENGTH=32768
 
 # Windows PowerShell (persistent user env var, then restart Ollama)
 [Environment]::SetEnvironmentVariable("OLLAMA_CONTEXT_LENGTH", "32768", "User")
-```
 
-Verify and start the proxy:
-
-```bash
 callbrace check --upstream http://127.0.0.1:11434
-callbrace serve --upstream http://127.0.0.1:11434 --port 8787
+callbrace serve --upstream http://127.0.0.1:11434 --port 8787 --trace
 ```
 
-#### Option B: `llama.cpp` (`llama-server`, default port `8080`)
-
-Start `llama-server` with `--jinja` and a 32K context window, then attach CallBrace:
+For **`llama-server`**:
 
 ```bash
 llama-server -hf bartowski/google_gemma-3-12b-it-GGUF:Q4_K_M --jinja -c 32768 --port 8080
-callbrace check --upstream http://127.0.0.1:8080
-callbrace serve --upstream http://127.0.0.1:8080 --port 8787
+callbrace serve --upstream http://127.0.0.1:8080 --port 8787 --trace
 ```
 
-#### Option C: LM Studio (`0.4.32`, default port `1234`)
-
-1. Download and load your model in LM Studio (e.g. `qwen2.5-coder-7b-instruct` or `gemma-3-12b-it`, `Q4_K_M`).
-2. Open **Model Server** in the left sidebar and toggle the server to **Running** (port `1234`).
-3. Verify the exact model ID exposed by LM Studio and start CallBrace:
+For **LM Studio (`0.4.32`)** — open **Model Server** in the left sidebar and toggle **Running** on port `1234`:
 
 ```bash
 callbrace check --upstream http://127.0.0.1:1234
-callbrace serve --upstream http://127.0.0.1:1234 --port 8787
+callbrace serve --upstream http://127.0.0.1:1234 --port 8787 --trace
 ```
 
-### Step 3: Connect Your Coding Agent
+#### Option B: Multi-Backend Router (`callbrace.toml`)
+
+Generate a starter config and route Ollama, `llama-server`, and LM Studio behind one port:
+
+```bash
+callbrace init-config
+callbrace check --config callbrace.toml
+callbrace serve --config callbrace.toml --trace
+```
+
+Then request `ollama/gemma3:12b`, `lmstudio/gemma-3-12b-it`, or `llamacpp/Qwen3-8B` from any client pointed at `http://127.0.0.1:8787/v1`.
+
+### Step 3: Open the Live Web Inspector
+
+![CallBrace Live Web Inspector](docs/inspector_ui.png)
+
+While CallBrace is running, open:
+
+```text
+http://127.0.0.1:8787/_callbrace/ui
+```
+
+Inspect live repair counters (`/_callbrace/stats`), active routes (`/_callbrace/routes`), and raw-vs-repaired diffs (`/_callbrace/traces`) with zero external dependencies.
+
+### Step 4: Connect Your Coding Agent
 
 Point any OpenAI-compatible client to `http://127.0.0.1:8787/v1` (any non-empty API key works, e.g. `callbrace`).
 
 #### OpenCode Desktop (`~/.config/opencode/opencode.jsonc`)
 
-Create or update `~/.config/opencode/opencode.jsonc` (on Windows: `C:\Users\<your-user>\.config\opencode\opencode.jsonc`, saved as UTF-8 without BOM):
+Create or update `~/.config/opencode/opencode.jsonc` (on Windows, save as UTF-8 without BOM):
 
 ```jsonc
 {
@@ -169,11 +214,7 @@ Create or update `~/.config/opencode/opencode.jsonc` (on Windows: `C:\Users\<you
 }
 ```
 
-Restart OpenCode and pick `gemma3:12b (CallBrace)` from the model selector. Replace model keys with the exact IDs shown by `callbrace check` if you are using LM Studio or `llama-server`.
-
 #### Continue (VS Code, Agent mode — `~/.continue/config.yaml`)
-
-Add a model entry to `~/.continue/config.yaml` (on Windows: `C:\Users\<your-user>\.continue\config.yaml`) with `capabilities: [tool_use]`:
 
 ```yaml
 name: Local CallBrace Config
@@ -193,7 +234,15 @@ models:
       - tool_use
 ```
 
-Reload VS Code, switch Continue to **Agent** mode, select `CallBrace gemma3:12b`, and ask it to inspect files in your workspace.
+#### Open WebUI (Docker — Native Function Calling)
+
+Start CallBrace bound to `0.0.0.0` so the container can reach it:
+
+```bash
+callbrace serve --host 0.0.0.0 --config callbrace.toml --trace
+```
+
+Point Open WebUI's OpenAI base URL to `http://host.docker.internal:8787/v1` (with any placeholder API key like `local`), select a routed model such as `ollama/gemma3:12b`, and set **Controls → Advanced Params → Function Calling** to **Native**.
 
 #### Python / OpenAI SDK (Custom Agents & MCP Clients)
 
@@ -212,27 +261,18 @@ resp = client.chat.completions.create(
 )
 ```
 
-### Step 4: Inspect Live Repairs & Run Your Own Benchmark
-
-Watch which repair rules fired in real time:
+### Step 5: Run Your Own Benchmark
 
 ```bash
-curl http://127.0.0.1:8787/_callbrace/stats
+# Core 30-case suite
+callbrace bench --upstream http://127.0.0.1:11434 --models gemma3:12b --suite core
+
+# Hard 12-case MCP & parallel-tool torture suite
+callbrace bench --upstream http://127.0.0.1:11434 --models gemma3:12b --suite mcp-hard
+
+# Full 42-case suite
+callbrace bench --upstream http://127.0.0.1:11434 --models gemma3:12b --suite all
 ```
-
-Or in Windows PowerShell:
-
-```powershell
-Invoke-RestMethod http://127.0.0.1:8787/_callbrace/stats | ConvertTo-Json -Depth 5
-```
-
-Run the built-in 30-case Direct vs CallBrace benchmark on your own GPU:
-
-```bash
-callbrace bench --upstream http://127.0.0.1:11434 --models gemma3:12b
-```
-
-This prints a terminal summary table and writes `bench_out/bench_results.json`, `bench_out/bench_failures.md`, and a ready-to-share `bench_out/reddit_table.md`.
 
 ## What CallBrace Fixes Automatically
 
@@ -249,18 +289,12 @@ This prints a terminal summary table and writes `bench_out/bench_results.json`, 
 
 ## What CallBrace Intentionally Does NOT Fix
 
-CallBrace is a **protocol repair layer**, not a benchmark cheat. The remaining **15/840 failures (1.8%)** across the 28 tested runs are genuine model reasoning mistakes that a proxy should never mask:
+CallBrace is a **protocol repair layer**, not a benchmark cheat. The remaining **15/840 failures (1.8%)** across the 28 tested `core` runs are genuine model reasoning mistakes that a proxy should never mask:
 
 - **Tool hallucinations on general-knowledge questions** (`select_05_negative_no_tool`): `llama3.1:8b`, `llama3.2:3b`, `Meta-Llama-3.1-8B-Instruct-GGUF`, and `Mistral-7B-Instruct-v0.3-GGUF` occasionally invent an `http_request` call instead of answering in plain text.
 - **Wrong tool choice or prose refusal**: `qwen2.5:3b` and `ministral-3:8b` sometimes call `list_dir` instead of `read_file`/`grep_search`, or answer in prose instead of calling a tool.
 - **Truncated string content**: `llama3.2:3b` and `Meta-Llama-3.1-8B-Instruct-GGUF` occasionally truncate code strings mid-token (`"msg = "`).
 - **Wrong argument value**: `DeepSeek-R1-Distill-Qwen-7B-GGUF` passed an incorrect regex pattern on `basic_03` and wrapped an enum string in extra quotes on `select_03`.
-
-## How It Compares
-
-- **Native `llama-server --jinja` / Ollama / LM Studio**: Great when the model's Jinja template matches your client and your MCP server emits clean JSON Schema. Breaks on quirky MCP schemas (e.g. [llama.cpp#14227](https://github.com/ggml-org/llama.cpp/issues/14227)), non-tool templates, or leaked XML/JSON tool calls. CallBrace sits directly in front of them with zero model changes.
-- **LiteLLM**: Full multi-provider gateway, not focused on local GGUF/Ollama tool-call edge cases (and has its own local tool-calling friction, e.g. [litellm#19742](https://github.com/BerriAI/litellm/issues/19742)). CallBrace is a tiny single-purpose sidecar you can run in front of Ollama, `llama-server`, or LM Studio in 10 seconds.
-- **Dedicated tool-call proxies** ([toolbridge](https://github.com/oct4pie/toolbridge), [llm-toolcall-proxy](https://github.com/ziozzang/llm-toolcall-proxy)): Similar spirit; CallBrace combines request-side MCP/GBNF schema sanitization, Turn-2 history normalization, content-part flattening, automatic `prompt-tools` fallback, multi-format response extraction (Hermes XML, nested XML, `<function>`, Mistral `[ARGS]`, bare/fenced JSON, Python dicts), SSE bridging, and a built-in reproducible 30-case benchmark (`callbrace bench`).
 
 ## Running Tests
 
@@ -268,4 +302,4 @@ CallBrace is a **protocol repair layer**, not a benchmark cheat. The remaining *
 python -m unittest discover -s tests -v
 ```
 
-All 62 stdlib `unittest` regression tests run in ~0.1s with zero network calls.
+All 73 stdlib `unittest` regression tests run in ~0.15s with zero network calls.

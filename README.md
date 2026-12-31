@@ -182,7 +182,8 @@ callbrace serve --config callbrace.toml --trace
 Example `callbrace.toml` (full template in [`callbrace.example.toml`](callbrace.example.toml)):
 
 ```toml
-default_backend = "ollama"
+[server]
+upstream = "http://127.0.0.1:11434"   # default fallback backend
 
 [backends.ollama]
 url = "http://127.0.0.1:11434"
@@ -193,11 +194,12 @@ url = "http://127.0.0.1:8080"
 [backends.lmstudio]
 url = "http://127.0.0.1:1234"
 
-[models."gemma3*"]
-prompt_tools = "always"
+[models."gemma-3-*"]
+backend = "lmstudio"
+prompt_tools = true
 ```
 
-Request any model with a `<backend>/<model>` prefix (such as `ollama/gemma3:12b`, `lmstudio/gemma-3-12b-it`, or `llamacpp/Qwen3-8B`), or omit the prefix to route to `default_backend`.
+Request any model with a `<backend>/<model>` prefix (such as `ollama/gemma3:12b`, `lmstudio/gemma-3-12b-it`, or `llamacpp/Qwen3-8B`), or omit the prefix to route to `[server].upstream` (or a matching `[models."..."]` rule).
 
 ### Step 3: Inspect Live Repairs (Web Inspector & CLI `--trace`)
 
@@ -297,7 +299,7 @@ client = OpenAI(
 )
 
 resp = client.chat.completions.create(
-    model="ollama/gemma3:12b",
+    model="gemma3:12b",  # or "ollama/gemma3:12b" when using --config callbrace.toml
     messages=[{"role": "user", "content": "List files in the current directory"}],
     tools=[...],
 )

@@ -49,6 +49,26 @@ def should_default_prompt_tools(model: str) -> bool:
     return any(token in low for token in _PROMPT_TOOLS_MODEL_TOKENS)
 
 
+def parse_tool_choice(tool_choice: Any) -> tuple[str, str | None]:
+    """Normalize OpenAI `tool_choice` into (mode, required_function_name).
+
+    Returns one of: ("auto", None), ("none", None), ("required", None), ("function", "<name>").
+    """
+    if tool_choice is None or tool_choice == "auto":
+        return "auto", None
+    if tool_choice == "none":
+        return "none", None
+    if tool_choice == "required":
+        return "required", None
+    if isinstance(tool_choice, dict):
+        fn = tool_choice.get("function")
+        if isinstance(fn, dict) and isinstance(fn.get("name"), str) and fn["name"].strip():
+            return "function", fn["name"].strip()
+        if isinstance(tool_choice.get("name"), str) and tool_choice["name"].strip():
+            return "function", tool_choice["name"].strip()
+    return "auto", None
+
+
 def _format_tool_catalog(tools: list[dict[str, Any]]) -> str:
     compact: list[dict[str, Any]] = []
     for t in tools:
@@ -101,10 +121,30 @@ def convert_payload_to_prompt_tools(payload: dict[str, Any]) -> dict[str, Any]:
     """Strip native `tools` and inject compact `<tool_call>` instructions into system messages."""
     out = copy.deepcopy(payload)
     tools = out.pop("tools", None) or []
-    out.pop("tool_choice", None)
+    raw_tool_choice = out.pop("tool_choice", None)
     out.pop("parallel_tool_calls", None)
 
+    choice_mode, required_fn = parse_tool_choice(raw_tool_choice)
     catalog = _format_tool_catalog(tools)
+
+    choice_directive = ""
+    if choice_mode == "none":
+        choice_directive = (
+            "\n6. IMPORTANT: Tool calling is DISABLED for this turn (tool_choice=none). "
+            "Respond ONLY in plain text and DO NOT emit any <tool_call> block."
+        )
+    elif choice_mode == "required":
+        choice_directive = (
+            "\n6. MANDATORY (tool_choice=required): You MUST call at least one tool from the list above "
+            "in this turn using <tool_call>...</tool_call>. Do NOT answer with plain text alone."
+        )
+    elif choice_mode == "function" and required_fn:
+        choice_directive = (
+            f"\n6. MANDATORY (tool_choice={required_fn}): You MUST call the tool named \"{required_fn}\" "
+            f"in this turn using <tool_call>{{\"name\": \"{required_fn}\", \"arguments\": {{...}}}}</tool_call>. "
+            "Do NOT call any other tool and do NOT answer with plain text alone."
+        )
+
     tool_system_prompt = (
         "You have access to the following tools (JSON Schema definitions):\n"
         f"{catalog}\n\n"
@@ -119,6 +159,7 @@ def convert_payload_to_prompt_tools(payload: dict[str, Any]) -> dict[str, Any]:
         "4. If the user asks a general knowledge question that does NOT require any tool, "
         "answer normally in plain text without emitting <tool_call>.\n"
         "5. Keep any internal reasoning very brief (1-2 sentences)."
+        f"{choice_directive}"
     )
 
     # Flatten any historical tool_calls / role="tool" messages so non-tool templates accept them

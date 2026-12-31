@@ -16,8 +16,20 @@ from rich.table import Table
 
 from . import __version__
 from .bench.runner import run_benchmark_sync
-from .config import EXAMPLE_CONFIG_TOML, ProxyConfig, load_config_from_toml
+from .config import (
+    EXAMPLE_CONFIG_TOML,
+    ProxyConfig,
+    generate_detected_config_toml,
+    load_config_from_toml,
+)
 from .proxy import create_app
+
+_DEFAULT_DETECT_TARGETS: tuple[tuple[str, str], ...] = (
+    ("ollama", "http://127.0.0.1:11434"),
+    ("llamacpp", "http://127.0.0.1:8080"),
+    ("lmstudio", "http://127.0.0.1:1234"),
+    ("vllm", "http://127.0.0.1:8000"),
+)
 
 
 async def _run_check(upstream: str, api_key: str | None) -> int:
@@ -78,7 +90,7 @@ async def _probe_backend(
     headers = {"authorization": f"Bearer {api_key}"} if api_key else {}
     kwargs: dict[str, object] = {
         "base_url": url.rstrip("/"),
-        "timeout": 5.0,
+        "timeout": 3.0,
         "headers": headers,
     }
     if transport is not None:
@@ -93,6 +105,37 @@ async def _probe_backend(
             return {"name": name, "url": url, "online": True, "models": models, "detail": "OK"}
     except Exception as exc:
         return {"name": name, "url": url, "online": False, "models": [], "detail": type(exc).__name__}
+
+
+async def _run_detect_backends(
+    console: Console | None = None,
+    transports: dict[str, httpx.AsyncBaseTransport] | None = None,
+) -> list[dict[str, object]]:
+    console = console or Console()
+    results = await asyncio.gather(
+        *[
+            _probe_backend(name, url, None, transport=(transports or {}).get(name))
+            for name, url in _DEFAULT_DETECT_TARGETS
+        ]
+    )
+    table = Table(show_header=True, header_style="bold")
+    table.add_column("Backend")
+    table.add_column("URL")
+    table.add_column("Status")
+    table.add_column("Models", justify="right")
+
+    for r in results:
+        models = r["models"]
+        assert isinstance(models, list)
+        status = "[green]ONLINE[/green]" if r["online"] else f"[dim]offline ({r['detail']})[/dim]"
+        table.add_row(str(r["name"]), str(r["url"]), status, str(len(models)))
+
+    console.print(table)
+    online_urls = [str(r["url"]) for r in results if r["online"]]
+    hint = _ollama_context_hint(online_urls)
+    if hint:
+        console.print(f"[yellow]{hint}[/yellow]")
+    return list(results)
 
 
 async def _run_check_config(
@@ -162,7 +205,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_serve.add_argument(
         "--config",
         default=None,
-        help="Optional path to callbrace.toml (multi-backend routing + per-model overrides)",
+        help="Optional path to callbrace.toml (multi-backend routing + per-model overrides + hot-reload)",
     )
     p_serve.add_argument(
         "--upstream",
@@ -174,6 +217,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_serve.add_argument("--timeout", type=float, default=None, help="Upstream timeout in seconds")
     p_serve.add_argument("--max-retries", type=int, default=None, help="Self-healing schema retries (default: 1)")
     p_serve.add_argument("--no-unstream-tools", action="store_true", help="Disable streaming tool-call bridge")
+    p_serve.add_argument(
+        "--smart-stream",
+        action="store_true",
+        help="Stream plain-text answers live while still buffering and repairing tool calls",
+    )
     p_serve.add_argument("--force-prompt-tools", action="store_true", help="Force compact <tool_call> prompt mode for all models")
     p_serve.add_argument("--trace", action="store_true", help="Print live Rich repair traces in the terminal")
     p_serve.add_argument("--api-key", default=None, help="Optional upstream Bearer API key")
@@ -227,8 +275,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_chk.add_argument("--api-key", default=None, help="Optional upstream Bearer API key")
 
     # init-config
-    p_init = sub.add_parser("init-config", help="Write a starter callbrace.toml multi-backend config.")
+    p_init = sub.add_parser("init-config", help="Write a starter or auto-detected callbrace.toml config.")
     p_init.add_argument("--out", default="callbrace.toml", help="Output file path (default: callbrace.toml)")
+    p_init.add_argument(
+        "--detect",
+        action="store_true",
+        help="Probe local Ollama/llama-server/LM Studio/vLLM ports and enable only running backends",
+    )
     p_init.add_argument("--force", action="store_true", help="Overwrite existing config file")
 
     return parser
@@ -252,6 +305,8 @@ def _build_serve_config(args: argparse.Namespace) -> ProxyConfig:
         cfg.max_retries = args.max_retries
     if args.no_unstream_tools:
         cfg.unstream_tools = False
+    if args.smart_stream:
+        cfg.smart_stream = True
     if args.force_prompt_tools:
         cfg.force_prompt_tools = True
     if args.trace:
@@ -282,6 +337,8 @@ def main(argv: list[str] | None = None) -> None:
         if cfg.backends:
             routed = ", ".join(f"{k}={v.normalized_url}" for k, v in cfg.backends.items())
             console.print(f"Routed backends: [cyan]{routed}[/cyan]")
+        if cfg.config_path:
+            console.print(f"Config hot-reload: [dim]watching {cfg.config_path}[/dim]")
         console.print(f"Web Inspector: [cyan]http://{cfg.host}:{cfg.port}/_callbrace/ui[/cyan]")
         console.print(f"Live stats:    [dim]http://{cfg.host}:{cfg.port}/_callbrace/stats[/dim]")
         uvicorn.run(app, host=cfg.host, port=cfg.port, log_level="warning" if args.quiet else "info")
@@ -316,8 +373,16 @@ def main(argv: list[str] | None = None) -> None:
         if out_path.exists() and not args.force:
             console.print(f"[red]File already exists:[/red] {out_path} (pass --force to overwrite)")
             sys.exit(1)
-        out_path.write_text(EXAMPLE_CONFIG_TOML, encoding="utf-8")
-        console.print(f"[green]Wrote starter config[/green] -> {out_path}")
+        if args.detect:
+            console.print(f"[bold]CallBrace Init v{__version__}[/bold] -> probing local backends...")
+            probes = asyncio.run(_run_detect_backends(console))
+            content = generate_detected_config_toml(probes)
+            out_path.write_text(content, encoding="utf-8")
+            online_n = sum(1 for p in probes if p.get("online"))
+            console.print(f"[green]Wrote auto-detected config ({online_n} online backend(s))[/green] -> {out_path}")
+        else:
+            out_path.write_text(EXAMPLE_CONFIG_TOML, encoding="utf-8")
+            console.print(f"[green]Wrote starter config[/green] -> {out_path}")
         console.print(f"Run: [bold]callbrace serve --config {out_path} --trace[/bold]")
         return
 

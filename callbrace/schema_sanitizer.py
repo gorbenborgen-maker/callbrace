@@ -180,3 +180,16 @@ def sanitize_tools(tools: Any) -> tuple[Any, list[str]]:
     # Deduplicate while preserving order
     unique_rules = list(dict.fromkeys(all_rules))
     return sanitized_list, unique_rules
+
+
+def sanitize_schema(schema: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
+    """Sanitize a standalone JSON Schema object (e.g. response_format.json_schema.schema)."""
+    if not isinstance(schema, dict):
+        return schema, []
+    defs: dict[str, Any] = {}
+    for k in ("$defs", "definitions"):
+        if isinstance(schema.get(k), dict):
+            defs.update(schema[k])
+    rules: list[str] = []
+    cleaned = _sanitize_node(copy.deepcopy(schema), defs, rules, is_root=True)
+    return cleaned, list(dict.fromkeys(rules))

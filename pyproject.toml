@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "callbrace"
-version = "2.0.0"
+version = "2.1.0"
 description = "Drop-in OpenAI-compatible repair proxy & multi-backend router for local LLM tool calling and MCP."
 readme = "README.md"
 license = { text = "MIT" }

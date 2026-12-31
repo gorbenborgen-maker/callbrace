@@ -1,8 +1,10 @@
-"""In-memory ring buffer of recent proxy traces + Rich terminal trace renderer."""
+"""In-memory ring buffer of recent proxy traces, context-limit diagnostics, sanitized export & Rich renderer."""
 
 from __future__ import annotations
 
 import json
+import os
+import re
 import threading
 import time
 from collections import deque
@@ -12,6 +14,76 @@ from typing import Any
 from rich.console import Console
 from rich.panel import Panel
 from rich.text import Text
+
+from . import __version__
+
+_SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"Bearer\s+[A-Za-z0-9._\-]{8,}", re.IGNORECASE), "Bearer [REDACTED]"),
+    (re.compile(r"\bsk-[A-Za-z0-9_\-]{12,}\b"), "sk-[REDACTED]"),
+    (re.compile(r"\bgh[pousr]_[A-Za-z0-9]{16,}\b"), "gh_[REDACTED]"),
+    (re.compile(r'("?(?:api[_-]?key|authorization|token|secret|password)"?\s*[:=]\s*"?)[^"\s,}]+', re.IGNORECASE), r"\1[REDACTED]"),
+)
+
+
+def redact_secrets(text: str) -> str:
+    """Scrub API keys, Bearer tokens, and common secrets before exporting a trace."""
+    cleaned = text
+    for pattern, repl in _SECRET_PATTERNS:
+        cleaned = pattern.sub(repl, cleaned)
+    return cleaned
+
+
+def estimate_prompt_tokens(payload: dict[str, Any]) -> int:
+    """Rough ~4 chars/token estimate for incoming messages + tools when upstream omits `usage`."""
+    try:
+        subset = {
+            "messages": payload.get("messages"),
+            "tools": payload.get("tools"),
+            "response_format": payload.get("response_format"),
+        }
+        raw = json.dumps(subset, ensure_ascii=False)
+        return max(1, len(raw) // 4)
+    except Exception:
+        return 0
+
+
+def detect_context_warning(
+    prompt_tokens: int | None,
+    upstream_url: str,
+    configured_limit: int = 0,
+) -> tuple[int | None, str | None]:
+    """Check whether prompt_tokens approaches the likely local context window limit."""
+    if not prompt_tokens or prompt_tokens <= 0:
+        return None, None
+
+    is_ollama = ":11434" in (upstream_url or "")
+    limit: int | None = configured_limit if configured_limit > 0 else None
+
+    if limit is None and is_ollama:
+        raw_env = os.environ.get("OLLAMA_CONTEXT_LENGTH", "").strip()
+        if raw_env:
+            try:
+                limit = int(raw_env)
+            except ValueError:
+                limit = 4096
+        else:
+            limit = 4096
+
+    if limit is None:
+        # Generic warning threshold for very large prompts on local models
+        if prompt_tokens >= 12000:
+            return None, f"Large prompt ({prompt_tokens:,} tokens) — verify your backend context length."
+        return None, None
+
+    ratio = prompt_tokens / max(1, limit)
+    if ratio >= 0.80:
+        pct = int(round(ratio * 100))
+        extra = " Set OLLAMA_CONTEXT_LENGTH=32768 to avoid silent tool-schema truncation." if is_ollama and limit < 16384 else ""
+        return (
+            limit,
+            f"Context truncation risk: {prompt_tokens:,} / {limit:,} tokens ({pct}%).{extra}",
+        )
+    return limit, None
 
 
 @dataclass
@@ -35,9 +107,41 @@ class TraceEntry:
     validation_errors: list[str] = field(default_factory=list)
     raw_preview: str = ""
     repaired_preview: str = ""
+    prompt_tokens: int | None = None
+    completion_tokens: int | None = None
+    prompt_tokens_estimated: bool = False
+    context_limit: int | None = None
+    context_warning: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
+
+    def to_sanitized_export(self) -> dict[str, Any]:
+        """Return a redacted, GitHub-Issue-ready JSON dict for bug reports."""
+        return {
+            "callbrace_version": __version__,
+            "trace_id": self.id,
+            "time": self.time_str,
+            "model": self.model,
+            "upstream_model": self.upstream_model,
+            "backend": self.backend,
+            "status_code": self.status_code,
+            "latency_ms": self.latency_ms,
+            "has_tools": self.has_tools,
+            "stream": self.stream,
+            "outcome": self.outcome,
+            "prompt_tokens": self.prompt_tokens,
+            "completion_tokens": self.completion_tokens,
+            "prompt_tokens_estimated": self.prompt_tokens_estimated,
+            "context_limit": self.context_limit,
+            "context_warning": self.context_warning,
+            "rules": list(self.rules),
+            "retried": self.retried,
+            "retry_succeeded": self.retry_succeeded,
+            "validation_errors": [redact_secrets(e) for e in self.validation_errors],
+            "raw_preview": redact_secrets(self.raw_preview),
+            "repaired_preview": redact_secrets(self.repaired_preview),
+        }
 
 
 def summarize_message_preview(resp_json: dict[str, Any] | None, *, max_len: int = 1200) -> str:
@@ -85,6 +189,13 @@ class TraceStore:
         with self._lock:
             self._entries.appendleft(entry)
 
+    def get(self, trace_id: str) -> TraceEntry | None:
+        with self._lock:
+            for e in self._entries:
+                if e.id == trace_id:
+                    return e
+        return None
+
     def list_recent(
         self,
         *,
@@ -122,6 +233,11 @@ def build_trace_entry(
     validation_errors: list[str] | None = None,
     raw_preview: str = "",
     repaired_preview: str = "",
+    prompt_tokens: int | None = None,
+    completion_tokens: int | None = None,
+    prompt_tokens_estimated: bool = False,
+    context_limit: int | None = None,
+    context_warning: str | None = None,
 ) -> TraceEntry:
     now = time.time()
     if status_code >= 400:
@@ -151,6 +267,11 @@ def build_trace_entry(
         validation_errors=list(validation_errors or []),
         raw_preview=raw_preview[:1400],
         repaired_preview=repaired_preview[:1400],
+        prompt_tokens=prompt_tokens,
+        completion_tokens=completion_tokens,
+        prompt_tokens_estimated=prompt_tokens_estimated,
+        context_limit=context_limit,
+        context_warning=context_warning,
     )
 
 
@@ -164,12 +285,19 @@ def print_rich_trace(entry: TraceEntry, console: Console | None = None) -> None:
         "error": "red",
     }
     border = color_map.get(entry.outcome, "white")
+    tok_part = ""
+    if entry.prompt_tokens is not None:
+        prefix = "~" if entry.prompt_tokens_estimated else ""
+        tok_part = f" | {prefix}{entry.prompt_tokens} prompt tok"
     title = (
         f"[bold]{entry.id}[/bold] [{border}]{entry.outcome.upper()}[/{border}] "
-        f"{entry.model} -> {entry.backend} | HTTP {entry.status_code} | {entry.latency_ms}ms"
+        f"{entry.model} -> {entry.backend} | HTTP {entry.status_code} | {entry.latency_ms}ms{tok_part}"
     )
 
     body = Text()
+    if entry.context_warning:
+        body.append("Warning: ", style="bold yellow")
+        body.append(entry.context_warning + "\n", style="yellow")
     if entry.rules:
         body.append("Rules: ", style="bold")
         body.append(", ".join(entry.rules) + "\n", style="cyan")

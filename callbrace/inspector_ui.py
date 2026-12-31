@@ -66,6 +66,11 @@ def render_inspector_html() -> str:
       background: var(--panel-2);
       color: var(--cyan);
     }}
+    .badge-warn {{
+      color: var(--yellow);
+      border-color: rgba(210,153,34,0.45);
+      background: rgba(210,153,34,0.12);
+    }}
     .controls {{
       display: flex;
       gap: 8px;
@@ -82,6 +87,11 @@ def render_inspector_html() -> str:
     }}
     button {{ cursor: pointer; }}
     button:hover {{ border-color: var(--cyan); }}
+    .btn-sm {{
+      padding: 4px 9px;
+      font-size: 12px;
+      font-family: var(--mono);
+    }}
     label {{ color: var(--muted); font-size: 13px; display: flex; align-items: center; gap: 5px; cursor: pointer; }}
     main {{ max-width: 1280px; margin: 0 auto; padding: 18px 22px 40px; }}
     .kpis {{
@@ -160,6 +170,24 @@ def render_inspector_html() -> str:
       background: #0b0f14;
     }}
     .trace-card.open .trace-body {{ display: block; }}
+    .trace-toolbar {{
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+      margin-bottom: 8px;
+    }}
+    .ctx-banner {{
+      background: rgba(210,153,34,0.14);
+      border: 1px solid rgba(210,153,34,0.45);
+      color: var(--yellow);
+      border-radius: 6px;
+      padding: 8px 12px;
+      font-family: var(--mono);
+      font-size: 12px;
+      margin-bottom: 10px;
+    }}
     .diff-grid {{
       display: grid;
       grid-template-columns: 1fr 1fr;
@@ -226,7 +254,7 @@ def render_inspector_html() -> str:
     <div class="section-title">Repair Rules Fired</div>
     <div class="rules-bar" id="rulesBar"><span class="rule-chip">No rules fired yet</span></div>
 
-    <div class="section-title">Recent Traces (click row to inspect Raw vs Repaired)</div>
+    <div class="section-title">Recent Traces (click row to inspect Raw vs Repaired or export sanitized trace)</div>
     <div class="trace-list" id="traceList">
       <div class="empty">Waiting for requests on /v1/chat/completions...</div>
     </div>
@@ -238,6 +266,35 @@ def render_inspector_html() -> str:
 
     function esc(s) {{
       return String(s || "").replace(/[&<>"]/g, c => ({{"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}})[c]);
+    }}
+
+    async function exportTrace(id, mode, btnEl) {{
+      try {{
+        const res = await fetch(`/_callbrace/traces/${{encodeURIComponent(id)}}/export`);
+        if (!res.ok) return;
+        const data = await res.json();
+        const text = JSON.stringify(data, null, 2);
+        if (mode === "copy") {{
+          await navigator.clipboard.writeText(text);
+          if (btnEl) {{
+            const prev = btnEl.textContent;
+            btnEl.textContent = "Copied!";
+            setTimeout(() => {{ btnEl.textContent = prev; }}, 1500);
+          }}
+        }} else {{
+          const blob = new Blob([text], {{ type: "application/json" }});
+          const url = URL.createObjectURL(blob);
+          const a = document.createElement("a");
+          a.href = url;
+          a.download = `callbrace_${{id}}_sanitized.json`;
+          document.body.appendChild(a);
+          a.click();
+          a.remove();
+          URL.revokeObjectURL(url);
+        }}
+      }} catch (e) {{
+        console.error("Export failed", e);
+      }}
     }}
 
     async function refresh() {{
@@ -282,6 +339,13 @@ def render_inspector_html() -> str:
           const rulesHtml = (t.rules && t.rules.length)
             ? t.rules.map(r => `<span class="badge">${{esc(r)}}</span>`).join(" ")
             : '<span style="color:var(--muted)">clean pass</span>';
+          const tokPrefix = t.prompt_tokens_estimated ? "~" : "";
+          const tokBadge = t.prompt_tokens
+            ? `<span class="badge${{t.context_warning ? ' badge-warn' : ''}}">${{tokPrefix}}${{t.prompt_tokens}} tok</span>`
+            : "";
+          const warnHtml = t.context_warning
+            ? `<div class="ctx-banner">⚠ ${{esc(t.context_warning)}}</div>`
+            : "";
           return `
             <div class="trace-card${{isOpen}}" data-id="${{esc(t.id)}}">
               <div class="trace-head" onclick="toggleCard('${{esc(t.id)}}')">
@@ -291,6 +355,7 @@ def render_inspector_html() -> str:
                   <span style="color:var(--muted)">via ${{esc(t.backend)}}</span>
                   <span style="color:var(--muted)">HTTP ${{t.status_code}}</span>
                   <span style="color:var(--muted)">${{t.latency_ms}}ms</span>
+                  ${{tokBadge}}
                 </div>
                 <div class="trace-meta">
                   <span>${{esc(t.time_str)}}</span>
@@ -298,7 +363,14 @@ def render_inspector_html() -> str:
                 </div>
               </div>
               <div class="trace-body">
-                <div>${{rulesHtml}}</div>
+                ${{warnHtml}}
+                <div class="trace-toolbar">
+                  <div>${{rulesHtml}}</div>
+                  <div style="display:flex;gap:6px;">
+                    <button class="btn-sm" onclick="event.stopPropagation(); exportTrace('${{esc(t.id)}}', 'copy', this)">Copy Sanitized Trace</button>
+                    <button class="btn-sm" onclick="event.stopPropagation(); exportTrace('${{esc(t.id)}}', 'download', this)">Download JSON</button>
+                  </div>
+                </div>
                 <div class="diff-grid">
                   <div class="diff-pane">
                     <h4>Raw Upstream Output</h4>

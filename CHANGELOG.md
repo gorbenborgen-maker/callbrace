@@ -2,6 +2,18 @@
 
 All notable changes to CallBrace are documented in this file.
 
+## [2.1.0] - 2026-12-31
+
+Install directly from PyPI: `pip install callbrace` (or `uvx callbrace serve`)
+
+### Added
+- **Smart Stream Buffering (`--smart-stream` / `smart_stream = true`):** Streams plain-text replies live token-by-token instead of buffering the entire upstream response when `tools` are present, while still buffering and repairing tool calls when a tool-call delta or inline marker is detected.
+- **Structured Outputs Repair (`response_format`: `json_object` & `json_schema`):** Sanitizes `json_schema` payloads for local GBNF backends (`$defs`/`$ref`, `anyOf` nullable, empty `not`), strips `<think>` blocks and markdown fences, deterministically repairs malformed JSON/Python dicts, and runs a 1-shot self-healing retry if required schema keys are still missing.
+- **`tool_choice` Enforcement (`none`, `required`, specific function):** Injects explicit `tool_choice` directives in `prompt_tools` mode, disables inline tool extraction when `tool_choice="none"`, and triggers a 1-shot self-healing retry if a model ignores `tool_choice="required"` or calls the wrong function.
+- **Auto-Detect Config (`callbrace init-config --detect`) & Live Hot-Reload:** Probes local Ollama (`11434`), `llama-server` (`8080`), LM Studio (`1234`), and vLLM (`8000`) ports to generate a tailored `callbrace.toml`, and automatically hot-reloads `callbrace.toml` changes while `callbrace serve --config` is running (safely keeping the last valid config if a file save has a syntax error).
+- **Web Inspector Context Diagnostics & Sanitized Trace Export:** Displays `prompt_tokens` and yellow **Context truncation risk** warnings (in both `/_callbrace/ui` and CLI `--trace`, plus `X-CallBrace-Context-Warning` header), and adds **Copy Sanitized Trace** / **Download JSON** buttons backed by `GET /_callbrace/traces/{id}/export` with automatic secret/API-key redaction for GitHub bug reports.
+- **GHCR Docker Automation & Compose Stack:** Added `.github/workflows/docker.yml` to publish `ghcr.io/gorbenborgen-maker/callbrace:latest` on release tags and a ready-to-run `docker-compose.yml` wiring CallBrace with Open WebUI.
+
 ## [2.0.0] - 2026-12-31
 
 Install directly from PyPI: `pip install callbrace`

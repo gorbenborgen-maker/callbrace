@@ -16,7 +16,16 @@ pip install callbrace
 callbrace serve --upstream http://127.0.0.1:11434 --port 8787 --trace
 ```
 
-## What's New in v2.0.0
+## What's New in v2.1.0
+
+- **Smart Stream Buffering (`--smart-stream`):** Streams plain-text answers live token-by-token instead of holding the full response when `tools` are attached, while still buffering and repairing tool calls automatically.
+- **Structured Outputs Repair (`response_format`: `json_object` & `json_schema`):** Sanitizes `json_schema` for local GBNF backends, strips `<think>`/fences, repairs malformed JSON/Python dicts, and runs a 1-shot self-healing retry if required fields are missing.
+- **`tool_choice` Enforcement (`none`, `required`, specific function):** Enforces explicit tool choices in both `prompt_tools` mode and 1-shot self-healing retries.
+- **Auto-Detect Config (`callbrace init-config --detect`) & Hot-Reload:** Probes local Ollama, `llama-server`, LM Studio, and vLLM ports to write `callbrace.toml` automatically, and hot-reloads config changes without restarting `callbrace serve`.
+- **Web Inspector Context Warnings & Sanitized Trace Export:** Shows `prompt_tokens` and **Context truncation risk** warnings in `/_callbrace/ui` and `--trace`, plus **Copy Sanitized Trace** / **Download JSON** (`/_callbrace/traces/{id}/export`) with automatic API-key redaction for bug reports.
+- **GHCR Docker Image & Compose Stack:** Added `.github/workflows/docker.yml` (`ghcr.io/gorbenborgen-maker/callbrace:latest`) and a ready-to-run `docker-compose.yml` for CallBrace + Open WebUI.
+
+### Also in v2.0.0
 
 - **Available on PyPI (`pip install callbrace`):** Install in one command on Python 3.10+ or run via the included non-root `Dockerfile`.
 - **Multi-Backend Router & `callbrace.toml`:** Route Ollama (`11434`), `llama-server` (`8080`), and LM Studio (`1234`) behind a single `http://127.0.0.1:8787/v1` endpoint using `<backend>/<model>` prefixes (e.g. `ollama/gemma3:12b`, `lmstudio/gemma-3-12b-it`), per-model glob overrides (`prompt_tools`, `max_retries`, `timeout`), live `/v1/models` aggregation, and `callbrace check --config callbrace.toml`.
@@ -121,6 +130,8 @@ Requires Python 3.10+. Install directly from PyPI:
 
 ```bash
 pip install callbrace
+# or run without installing globally via uv:
+uvx callbrace serve --upstream http://127.0.0.1:11434 --port 8787 --smart-stream --trace
 ```
 
 Or install from source:
@@ -131,11 +142,13 @@ cd callbrace
 pip install -e .
 ```
 
-Or run in Docker (non-root container with built-in healthcheck):
+Or run in Docker (prebuilt GHCR image or local `docker-compose.yml` with Open WebUI):
 
 ```bash
-docker build -t callbrace .
-docker run --rm -p 8787:8787 callbrace serve --host 0.0.0.0 --upstream http://host.docker.internal:11434
+docker run --rm -p 8787:8787 ghcr.io/gorbenborgen-maker/callbrace:latest serve --host 0.0.0.0 --upstream http://host.docker.internal:11434 --smart-stream
+
+# Or start CallBrace + Open WebUI together:
+docker compose up -d
 ```
 
 ### Step 2: Start CallBrace
@@ -174,10 +187,12 @@ callbrace serve --upstream http://127.0.0.1:1234 --port 8787 --trace
 Route Ollama, `llama-server`, and LM Studio behind one `http://127.0.0.1:8787/v1` endpoint with per-model overrides and live `/v1/models` aggregation:
 
 ```bash
-callbrace init-config
+callbrace init-config --detect
 callbrace check --config callbrace.toml
 callbrace serve --config callbrace.toml --trace
 ```
+
+Edits to `callbrace.toml` are hot-reloaded automatically without restarting CallBrace.
 
 Example `callbrace.toml` (full template in [`callbrace.example.toml`](callbrace.example.toml)):
 
@@ -215,7 +230,8 @@ Useful local inspection endpoints:
 - `/_callbrace/ui` — live dark-mode Web Inspector with raw-vs-repaired diffs
 - `/_callbrace/stats` — cumulative repair counters and rescue metrics
 - `/_callbrace/routes` — active backend routing table (API keys masked)
-- `/_callbrace/traces` — recent trace ring buffer (`GET` to inspect, `DELETE` to clear)
+- `/_callbrace/traces` — recent trace ring buffer with `prompt_tokens` and context truncation warnings (`GET` to inspect, `DELETE` to clear)
+- `/_callbrace/traces/{id}/export` — redacted, GitHub-Issue-ready JSON export (also available via **Copy Sanitized Trace** in the UI)
 
 ### Step 4: Connect Your Client
 
@@ -348,4 +364,4 @@ See [`CHANGELOG.md`](CHANGELOG.md) for the full release history.
 python -m unittest discover -s tests -v
 ```
 
-All 73 stdlib `unittest` regression tests run in ~0.15s with zero network calls.
+All 82 stdlib `unittest` regression tests run in ~0.35s with zero network calls.

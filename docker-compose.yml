@@ -1,0 +1,41 @@
+# Example Docker Compose stack: CallBrace repair proxy + Open WebUI
+# Usage:
+#   docker compose up -d
+# Then open Open WebUI at http://127.0.0.1:3000 and CallBrace Web Inspector at http://127.0.0.1:8787/_callbrace/ui
+
+services:
+  callbrace:
+    image: ghcr.io/gorbenborgen-maker/callbrace:latest
+    build: .
+    container_name: callbrace
+    ports:
+      - "8787:8787"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    command:
+      - serve
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8787"
+      - --upstream
+      - http://host.docker.internal:11434
+      - --smart-stream
+    restart: unless-stopped
+
+  open-webui:
+    image: ghcr.io/open-webui/open-webui:main
+    container_name: open-webui
+    depends_on:
+      - callbrace
+    ports:
+      - "3000:8080"
+    environment:
+      - OPENAI_API_BASE_URL=http://callbrace:8787/v1
+      - OPENAI_API_KEY=callbrace
+    volumes:
+      - open-webui-data:/app/backend/data
+    restart: unless-stopped
+
+volumes:
+  open-webui-data:

@@ -1,4 +1,4 @@
-"""Runtime configuration, callbrace.toml loader, and multi-backend model router."""
+"""Runtime configuration, callbrace.toml loader, hot-reload, and multi-backend model router."""
 
 from __future__ import annotations
 
@@ -45,6 +45,7 @@ class ModelOverride:
     max_retries: int | None = None
     timeout: float | None = None
     unstream_tools: bool | None = None
+    smart_stream: bool | None = None
 
 
 @dataclass
@@ -59,6 +60,7 @@ class ResolvedRoute:
     prompt_tools_override: bool | None
     max_retries: int
     unstream_tools: bool
+    smart_stream: bool = False
 
 
 @dataclass
@@ -73,15 +75,19 @@ class ProxyConfig:
     sanitize_schemas: bool = True
     normalize_requests: bool = True
     repair_responses: bool = True
+    repair_structured_outputs: bool = True
     extract_inline_calls: bool = True
     coerce_types: bool = True
     fuzzy_tool_names: bool = True
     unstream_tools: bool = True
+    smart_stream: bool = False
     api_key: str | None = None
     log_repairs: bool = True
     force_prompt_tools: bool = False
     trace: bool = False
     trace_history_size: int = 100
+    context_warn_threshold: int = 0
+    config_path: str | None = None
     backends: dict[str, BackendTarget] = field(default_factory=dict)
     model_overrides: list[ModelOverride] = field(default_factory=list)
 
@@ -122,6 +128,7 @@ class ProxyConfig:
         prompt_tools_override: bool | None = True if self.force_prompt_tools else None
         max_retries = self.max_retries
         unstream_tools = self.unstream_tools
+        smart_stream = self.smart_stream
 
         if ov is not None:
             if ov.backend and backend_name == "default" and ov.backend in self.backends:
@@ -138,6 +145,8 @@ class ProxyConfig:
                 timeout = ov.timeout
             if ov.unstream_tools is not None:
                 unstream_tools = ov.unstream_tools
+            if ov.smart_stream is not None:
+                smart_stream = ov.smart_stream
 
         return ResolvedRoute(
             backend_name=backend_name,
@@ -148,7 +157,29 @@ class ProxyConfig:
             prompt_tools_override=prompt_tools_override,
             max_retries=max_retries,
             unstream_tools=unstream_tools,
+            smart_stream=smart_stream,
         )
+
+    def apply_hot_reload(self, updated: ProxyConfig) -> None:
+        """Apply hot-reloaded fields from a newly parsed TOML config without changing bind host/port."""
+        self.upstream_url = updated.upstream_url
+        self.timeout = updated.timeout
+        self.api_key = updated.api_key
+        self.max_retries = updated.max_retries
+        self.sanitize_schemas = updated.sanitize_schemas
+        self.normalize_requests = updated.normalize_requests
+        self.repair_responses = updated.repair_responses
+        self.repair_structured_outputs = updated.repair_structured_outputs
+        self.extract_inline_calls = updated.extract_inline_calls
+        self.coerce_types = updated.coerce_types
+        self.fuzzy_tool_names = updated.fuzzy_tool_names
+        self.unstream_tools = updated.unstream_tools
+        self.smart_stream = updated.smart_stream
+        self.force_prompt_tools = updated.force_prompt_tools
+        self.log_repairs = updated.log_repairs
+        self.context_warn_threshold = updated.context_warn_threshold
+        self.backends = updated.backends
+        self.model_overrides = updated.model_overrides
 
 
 def load_config_from_toml(path: str | Path) -> ProxyConfig:
@@ -190,6 +221,7 @@ def load_config_from_toml(path: str | Path) -> ProxyConfig:
                     max_retries=int(entry["max_retries"]) if "max_retries" in entry else None,
                     timeout=float(entry["timeout"]) if "timeout" in entry else None,
                     unstream_tools=bool(entry["unstream_tools"]) if "unstream_tools" in entry else None,
+                    smart_stream=bool(entry["smart_stream"]) if "smart_stream" in entry else None,
                 )
             )
 
@@ -209,21 +241,84 @@ def load_config_from_toml(path: str | Path) -> ProxyConfig:
         sanitize_schemas=bool(repairs.get("sanitize_schemas", True)),
         normalize_requests=bool(repairs.get("normalize_requests", True)),
         repair_responses=bool(repairs.get("repair_responses", True)),
+        repair_structured_outputs=bool(repairs.get("repair_structured_outputs", True)),
         extract_inline_calls=bool(repairs.get("extract_inline_calls", True)),
         coerce_types=bool(repairs.get("coerce_types", True)),
         fuzzy_tool_names=bool(repairs.get("fuzzy_tool_names", True)),
         unstream_tools=bool(repairs.get("unstream_tools", True)),
+        smart_stream=bool(repairs.get("smart_stream", False)),
         force_prompt_tools=bool(repairs.get("force_prompt_tools", False)),
         log_repairs=bool(server.get("log_repairs", True)),
         trace=bool(server.get("trace", False)),
         trace_history_size=int(server.get("trace_history_size", 100)),
+        context_warn_threshold=int(server.get("context_warn_threshold", 0)),
+        config_path=str(cfg_path.resolve()),
         backends=backends,
         model_overrides=overrides,
     )
 
 
-EXAMPLE_CONFIG_TOML = """# CallBrace v2.0 configuration (multi-backend router + per-model overrides)
+def generate_detected_config_toml(probes: list[dict[str, Any]]) -> str:
+    """Build a ready-to-use callbrace.toml from live backend probe results."""
+    online = [p for p in probes if p.get("online")]
+    default_url = str(online[0]["url"]) if online else "http://127.0.0.1:11434"
+
+    lines = [
+        "# CallBrace v2.1 configuration (auto-detected via `callbrace init-config --detect`)",
+        "# Start with: callbrace serve --config callbrace.toml --trace",
+        "# Changes to this file are hot-reloaded automatically while CallBrace is running.",
+        "",
+        "[server]",
+        'host = "127.0.0.1"',
+        "port = 8787",
+        f'upstream = "{default_url}"',
+        "timeout = 300.0",
+        "trace = false",
+        "trace_history_size = 100",
+        "",
+        "[repairs]",
+        "max_retries = 1",
+        "sanitize_schemas = true",
+        "normalize_requests = true",
+        "repair_responses = true",
+        "repair_structured_outputs = true",
+        "extract_inline_calls = true",
+        "coerce_types = true",
+        "fuzzy_tool_names = true",
+        "unstream_tools = true",
+        "smart_stream = true",
+        "force_prompt_tools = false",
+        "",
+        '# Named backends: call with "<backend>/<model>", e.g. "ollama/gemma3:12b"',
+    ]
+
+    for p in probes:
+        name = str(p["name"])
+        url = str(p["url"])
+        if p.get("online"):
+            models = p.get("models") or []
+            lines.append(f"[backends.{name}]  # ONLINE ({len(models)} model(s))")
+            lines.append(f'url = "{url}"')
+        else:
+            lines.append(f"# [backends.{name}]  # OFFLINE at detection time")
+            lines.append(f'# url = "{url}"')
+        lines.append("")
+
+    lines.extend(
+        [
+            "# Optional per-model overrides (glob patterns supported)",
+            '[models."deepseek-r1*"]',
+            "prompt_tools = true",
+            "max_retries = 1",
+            "",
+        ]
+    )
+    return "\n".join(lines)
+
+
+EXAMPLE_CONFIG_TOML = """# CallBrace v2.1 configuration (multi-backend router + per-model overrides)
 # Start with: callbrace serve --config callbrace.toml --trace
+# Changes to this file are hot-reloaded automatically while CallBrace is running.
 
 [server]
 host = "127.0.0.1"
@@ -238,10 +333,12 @@ max_retries = 1
 sanitize_schemas = true
 normalize_requests = true
 repair_responses = true
+repair_structured_outputs = true
 extract_inline_calls = true
 coerce_types = true
 fuzzy_tool_names = true
 unstream_tools = true
+smart_stream = true
 force_prompt_tools = false
 
 # Named backends: call with "<backend>/<model>", e.g. "lmstudio/gemma-3-12b-it"

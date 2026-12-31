@@ -1,5 +1,6 @@
-# CallBrace v2.0 configuration (multi-backend router + per-model overrides)
-# Start with: callbrace serve --config callbrace.example.toml --trace
+# CallBrace v2.1 configuration (multi-backend router + per-model overrides)
+# Start with: callbrace serve --config callbrace.toml --trace
+# Changes to this file are hot-reloaded automatically while CallBrace is running.
 
 [server]
 host = "127.0.0.1"
@@ -14,10 +15,12 @@ max_retries = 1
 sanitize_schemas = true
 normalize_requests = true
 repair_responses = true
+repair_structured_outputs = true
 extract_inline_calls = true
 coerce_types = true
 fuzzy_tool_names = true
 unstream_tools = true
+smart_stream = true
 force_prompt_tools = false
 
 # Named backends: call with "<backend>/<model>", e.g. "lmstudio/gemma-3-12b-it"

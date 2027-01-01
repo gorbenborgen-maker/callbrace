@@ -4,18 +4,34 @@ Zero-LiteLLM native adapter enabling Claude Code and Anthropic SDK clients to us
 local models through CallBrace's full schema-sanitization, tool-repair, and retry pipeline:
 - Translates Anthropic `system`, `messages` (`text`, `thinking`, `tool_use`, `tool_result`),
   `tools` (`input_schema`), and `tool_choice`.
+- Strips Anthropic server-side tools without `input_schema` (web_search_*, web_fetch*,
+  computer_*, text_editor_*, bash_*) that cause 400 on local backends (vllm#46790).
+- Strips `x-anthropic-billing-header` lines from `system` text (vllm#70490).
+- Forwards `thinking` (`enabled`/`adaptive`/`disabled`) and `output_config.effort` for
+  per-backend translation.
 - Re-roles embedded `role: "system"` reminders inside `messages[]` to `user` to preserve
   Ollama / llama.cpp KV prefix-cache stability (ollama/ollama#18431).
-- Emits stateful Anthropic SSE lifecycle events (`message_start` -> `content_block_start` ->
-  `content_block_delta` -> `content_block_stop` -> `message_delta` -> `message_stop`)
-  handling mixed thinking + text + `tool_use` cleanly.
+- Normalizes `cache_read_input_tokens` so `input_tokens` never double-counts cached tokens
+  (lmstudio#2569).
+- Emits stateful Anthropic SSE lifecycle events with non-empty thinking signature.
 """
 
 from __future__ import annotations
 
 import json
+import re
 import uuid
 from typing import Any, Iterator
+
+_BILLING_HEADER_RE = re.compile(r"(?im)^[ \t]*x-anthropic-billing-header\s*:[^\n]*\n?")
+_SERVER_TOOL_PREFIXES = (
+    "web_search",
+    "web_fetch",
+    "computer_",
+    "text_editor_",
+    "bash_",
+    "code_execution",
+)
 
 
 def _strip_cache_control(obj: Any) -> Any:
@@ -26,26 +42,43 @@ def _strip_cache_control(obj: Any) -> Any:
     return obj
 
 
-def _extract_system_text(system: Any) -> str:
+def _extract_system_text(system: Any) -> tuple[str, bool]:
+    raw = ""
     if isinstance(system, str):
-        return system
-    if isinstance(system, list):
+        raw = system
+    elif isinstance(system, list):
         parts: list[str] = []
         for blk in system:
             if isinstance(blk, str):
                 parts.append(blk)
             elif isinstance(blk, dict) and isinstance(blk.get("text"), str):
                 parts.append(blk["text"])
-        return "\n\n".join(parts)
-    return ""
+        raw = "\n\n".join(parts)
+
+    if not raw:
+        return "", False
+    cleaned, count = _BILLING_HEADER_RE.subn("", raw)
+    return cleaned.strip(), count > 0
 
 
-def _convert_anthropic_tools(raw_tools: Any) -> list[dict[str, Any]]:
+def _is_anthropic_server_tool(t: dict[str, Any]) -> bool:
+    if "input_schema" in t and isinstance(t.get("input_schema"), dict):
+        return False
+    return True
+
+
+def _convert_anthropic_tools(raw_tools: Any, rules: list[str]) -> list[dict[str, Any]]:
     if not isinstance(raw_tools, list):
         return []
     out: list[dict[str, Any]] = []
+    stripped_server = False
     for t in raw_tools:
-        if not isinstance(t, dict) or not isinstance(t.get("name"), str):
+        if not isinstance(t, dict):
+            continue
+        if _is_anthropic_server_tool(t):
+            stripped_server = True
+            continue
+        if not isinstance(t.get("name"), str):
             continue
         fn: dict[str, Any] = {
             "name": t["name"],
@@ -54,6 +87,8 @@ def _convert_anthropic_tools(raw_tools: Any) -> list[dict[str, Any]]:
         if t.get("description"):
             fn["description"] = t["description"]
         out.append({"type": "function", "function": fn})
+    if stripped_server:
+        rules.append("anthropic_strip_server_tools")
     return out
 
 
@@ -77,8 +112,10 @@ def anthropic_request_to_chat(body: dict[str, Any]) -> tuple[dict[str, Any], lis
     rules: list[str] = ["adapter_anthropic_messages"]
     messages: list[dict[str, Any]] = []
 
-    sys_text = _extract_system_text(body.get("system"))
-    if sys_text.strip():
+    sys_text, stripped_billing = _extract_system_text(body.get("system"))
+    if stripped_billing:
+        rules.append("anthropic_strip_billing_header")
+    if sys_text:
         messages.append({"role": "system", "content": sys_text})
 
     rerolled_embedded_sys = False
@@ -88,7 +125,6 @@ def anthropic_request_to_chat(body: dict[str, Any]) -> tuple[dict[str, Any], lis
         role = str(msg.get("role") or "user")
         content = msg.get("content")
 
-        # Fix ollama/ollama#18431: embedded system reminders inside messages[] bust KV prefix cache
         if role == "system":
             role = "user"
             rerolled_embedded_sys = True
@@ -137,7 +173,6 @@ def anthropic_request_to_chat(body: dict[str, Any]) -> tuple[dict[str, Any], lis
                 out_msg["tool_calls"] = tool_calls
             messages.append(out_msg)
         else:
-            # User turn may contain both tool_result blocks and text blocks
             user_text_parts: list[str] = []
             for blk in content:
                 if not isinstance(blk, dict):
@@ -186,8 +221,12 @@ def anthropic_request_to_chat(body: dict[str, Any]) -> tuple[dict[str, Any], lis
         chat_payload["top_p"] = body["top_p"]
     if body.get("stop_sequences"):
         chat_payload["stop"] = body["stop_sequences"]
+    if "thinking" in body and body["thinking"] is not None:
+        chat_payload["thinking"] = body["thinking"]
+    if isinstance(body.get("output_config"), dict):
+        chat_payload["output_config"] = body["output_config"]
 
-    tools = _convert_anthropic_tools(body.get("tools"))
+    tools = _convert_anthropic_tools(body.get("tools"), rules)
     if tools:
         chat_payload["tools"] = tools
 
@@ -198,7 +237,7 @@ def anthropic_request_to_chat(body: dict[str, Any]) -> tuple[dict[str, Any], lis
     if isinstance(raw_tc, dict) and raw_tc.get("disable_parallel_tool_use") is True:
         chat_payload["parallel_tool_calls"] = False
 
-    return chat_payload, rules
+    return chat_payload, list(dict.fromkeys(rules))
 
 
 def chat_response_to_anthropic(
@@ -219,7 +258,13 @@ def chat_response_to_anthropic(
 
     reasoning = msg.get("reasoning_content") or msg.get("reasoning")
     if isinstance(reasoning, str) and reasoning:
-        content_blocks.append({"type": "thinking", "thinking": reasoning, "signature": ""})
+        content_blocks.append(
+            {
+                "type": "thinking",
+                "thinking": reasoning,
+                "signature": "callbrace_local_thinking",
+            }
+        )
 
     text = msg.get("content")
     if isinstance(text, str) and text:
@@ -259,8 +304,26 @@ def chat_response_to_anthropic(
         stop_reason = "end_turn"
 
     usage_in = chat_resp.get("usage") if isinstance(chat_resp.get("usage"), dict) else {}
-    in_tok = int(usage_in.get("prompt_tokens") or 0)
+    raw_in_tok = int(usage_in.get("prompt_tokens") or 0)
     out_tok = int(usage_in.get("completion_tokens") or 0)
+    prompt_details = (
+        usage_in.get("prompt_tokens_details")
+        if isinstance(usage_in.get("prompt_tokens_details"), dict)
+        else {}
+    )
+    openai_cached_tok = int(prompt_details.get("cached_tokens") or 0)
+    anthropic_cached_tok = int(usage_in.get("cache_read_input_tokens") or 0)
+    cached_tok = openai_cached_tok or anthropic_cached_tok
+    cache_create_tok = int(usage_in.get("cache_creation_input_tokens") or 0)
+
+    # Normalize LM Studio / OpenAI prompt_tokens (which include cached_tokens) to Anthropic's
+    # non-cached `input_tokens` so Claude Code doesn't double-count (lmstudio#2569).
+    # Only subtract when cached tokens came from OpenAI prompt_tokens_details.cached_tokens,
+    # not when the backend already emitted separate Anthropic cache_read_input_tokens.
+    if openai_cached_tok > 0 and raw_in_tok >= openai_cached_tok:
+        in_tok = raw_in_tok - openai_cached_tok
+    else:
+        in_tok = raw_in_tok
 
     return {
         "id": msg_id,
@@ -273,8 +336,8 @@ def chat_response_to_anthropic(
         "usage": {
             "input_tokens": in_tok,
             "output_tokens": out_tok,
-            "cache_creation_input_tokens": 0,
-            "cache_read_input_tokens": 0,
+            "cache_creation_input_tokens": cache_create_tok,
+            "cache_read_input_tokens": cached_tok,
         },
     }
 
@@ -297,13 +360,19 @@ def anthropic_to_sse_chunks(msg_obj: dict[str, Any]) -> Iterator[bytes]:
         "content": [],
         "stop_reason": None,
         "stop_sequence": None,
-        "usage": {"input_tokens": usage.get("input_tokens", 0), "output_tokens": 0, "cache_creation_input_tokens": usage.get("cache_creation_input_tokens", 0), "cache_read_input_tokens": usage.get("cache_read_input_tokens", 0)},
+        "usage": {
+            "input_tokens": usage.get("input_tokens", 0),
+            "output_tokens": 0,
+            "cache_creation_input_tokens": usage.get("cache_creation_input_tokens", 0),
+            "cache_read_input_tokens": usage.get("cache_read_input_tokens", 0),
+        },
     }
     yield _sse("message_start", {"type": "message_start", "message": start_msg})
 
     for idx, blk in enumerate(msg_obj.get("content") or []):
         btype = blk.get("type")
         if btype == "thinking":
+            sig = str(blk.get("signature") or "callbrace_local_thinking")
             yield _sse(
                 "content_block_start",
                 {
@@ -326,7 +395,7 @@ def anthropic_to_sse_chunks(msg_obj: dict[str, Any]) -> Iterator[bytes]:
                 {
                     "type": "content_block_delta",
                     "index": idx,
-                    "delta": {"type": "signature_delta", "signature": str(blk.get("signature") or "")},
+                    "delta": {"type": "signature_delta", "signature": sig},
                 },
             )
             yield _sse("content_block_stop", {"type": "content_block_stop", "index": idx})

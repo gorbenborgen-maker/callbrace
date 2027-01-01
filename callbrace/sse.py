@@ -1,4 +1,5 @@
-"""OpenAI-compatible SSE chunk emitter, tool-call index re-indexer, and stream abort guard."""
+"""OpenAI-compatible SSE chunk emitter, tool-call index re-indexer, XGrammar whitespace loop guard,
+and stream abort guard."""
 
 from __future__ import annotations
 
@@ -44,8 +45,6 @@ class StreamToolCallReindexer:
                 self.reindexed = True
             return assigned
 
-        # No `id` on this delta chunk: if a brand new `function.name` arrives on an index
-        # that already has a name, treat it as a new parallel tool call slot.
         if fn_name and isinstance(raw_idx, int) and self._slot_has_name.get(raw_idx):
             assigned = self._next_index
             self._next_index += 1
@@ -63,7 +62,6 @@ class StreamToolCallReindexer:
                 self._slot_has_name[assigned] = True
             return assigned
 
-        # Continuation arguments chunk without `id`
         if isinstance(raw_idx, int) and raw_idx == 0 and self._last_index > 0:
             self.reindexed = True
             return self._last_index
@@ -94,19 +92,38 @@ class StreamToolCallReindexer:
         return ev
 
 
+def _update_ws_count(current: int, chunk: str) -> int:
+    if not chunk:
+        return current
+    stripped = chunk.rstrip()
+    if not stripped:
+        return current + len(chunk)
+    return len(chunk) - len(stripped)
+
+
 async def guard_sse_line_stream(
     lines: AsyncIterator[str],
     *,
     fallback_model: str = "local-model",
+    max_consecutive_whitespace: int = 128,
+    thinking_disabled: bool = False,
 ) -> AsyncIterator[bytes]:
     """Wrap a raw upstream SSE line stream with:
     1. Sequential `delta.tool_calls[].index` re-indexing.
-    2. Stream Abort Guard: synthesizes a clean terminal chunk + `data: [DONE]` if upstream
+    2. Bidirectional `delta.reasoning` <-> `delta.reasoning_content` aliasing & empty-content salvage
+       (vllm#37558, #40816, lmstudio#1773).
+    3. XGrammar infinite whitespace loop guard (vllm#38696, #48765, #54497).
+    4. Stream Abort Guard: synthesizes a clean terminal chunk + `data: [DONE]` if upstream
        closes without emitting `[DONE]`.
     """
     reindexer = StreamToolCallReindexer()
     saw_done = False
     saw_finish_reason = False
+    saw_nonempty_content = False
+    saw_tool_calls = False
+    buffered_reasoning: list[str] = []
+    consecutive_ws = 0
+    aborted_ws_loop = False
     last_id = f"chatcmpl-{uuid.uuid4().hex[:12]}"
     last_model = fallback_model
     last_created = int(time.time())
@@ -119,6 +136,22 @@ async def guard_sse_line_stream(
         if stripped.startswith("data:"):
             data_str = stripped[5:].strip()
             if data_str == "[DONE]":
+                if not saw_nonempty_content and not saw_tool_calls and buffered_reasoning and thinking_disabled:
+                    salvage = {
+                        "id": last_id,
+                        "object": "chat.completion.chunk",
+                        "created": last_created,
+                        "model": last_model,
+                        "choices": [
+                            {
+                                "index": 0,
+                                "delta": {"content": "".join(buffered_reasoning).strip()},
+                                "finish_reason": None,
+                            }
+                        ],
+                    }
+                    yield f"data: {json.dumps(salvage, ensure_ascii=False)}\n\n".encode("utf-8")
+                    saw_nonempty_content = True
                 saw_done = True
                 yield b"data: [DONE]\n\n"
                 continue
@@ -136,23 +169,76 @@ async def guard_sse_line_stream(
                 if isinstance(ev.get("created"), int):
                     last_created = ev["created"]
                 choices = ev.get("choices") or []
-                if choices and isinstance(choices[0], dict) and choices[0].get("finish_reason"):
-                    saw_finish_reason = True
+                if choices and isinstance(choices[0], dict):
+                    ch0 = choices[0]
+                    delta = ch0.get("delta") if isinstance(ch0.get("delta"), dict) else {}
+
+                    # Bidirectional reasoning <-> reasoning_content alias
+                    r_alias = delta.get("reasoning")
+                    r_content = delta.get("reasoning_content")
+                    if isinstance(r_alias, str) and r_alias and not r_content:
+                        delta["reasoning_content"] = r_alias
+                        r_content = r_alias
+                    elif isinstance(r_content, str) and r_content and not r_alias:
+                        delta["reasoning"] = r_content
+                    if isinstance(r_content, str) and r_content:
+                        buffered_reasoning.append(r_content)
+
+                    c_chunk = delta.get("content")
+                    if isinstance(c_chunk, str) and c_chunk:
+                        if c_chunk.strip():
+                            saw_nonempty_content = True
+                        consecutive_ws = _update_ws_count(consecutive_ws, c_chunk)
+                    if isinstance(delta.get("tool_calls"), list) and delta["tool_calls"]:
+                        saw_tool_calls = True
+                        for tc in delta["tool_calls"]:
+                            if isinstance(tc, dict):
+                                fn = tc.get("function") if isinstance(tc.get("function"), dict) else {}
+                                a_chunk = fn.get("arguments")
+                                if isinstance(a_chunk, str) and a_chunk:
+                                    consecutive_ws = _update_ws_count(consecutive_ws, a_chunk)
+
+                    if max_consecutive_whitespace > 0 and consecutive_ws >= max_consecutive_whitespace:
+                        aborted_ws_loop = True
+                        break
+
+                    if ch0.get("finish_reason"):
+                        if not saw_nonempty_content and not saw_tool_calls and buffered_reasoning and thinking_disabled:
+                            delta["content"] = "".join(buffered_reasoning).strip()
+                            saw_nonempty_content = True
+                        saw_finish_reason = True
+
                 ev = reindexer.rewrite_event(ev)
                 yield f"data: {json.dumps(ev, ensure_ascii=False)}\n".encode("utf-8")
                 continue
 
         yield (line + "\n").encode("utf-8")
 
-    # Stream Abort Guard: cleanly terminate if upstream closed prematurely
-    if not saw_done:
-        if not saw_finish_reason:
+    # Salvage reasoning -> content if stream ended without content or tool_calls
+    if not saw_nonempty_content and not saw_tool_calls and buffered_reasoning and not saw_done and thinking_disabled:
+        salvage = {
+            "id": last_id,
+            "object": "chat.completion.chunk",
+            "created": last_created,
+            "model": last_model,
+            "choices": [
+                {
+                    "index": 0,
+                    "delta": {"content": "".join(buffered_reasoning).strip()},
+                    "finish_reason": None,
+                }
+            ],
+        }
+        yield f"data: {json.dumps(salvage, ensure_ascii=False)}\n\n".encode("utf-8")
+
+    if not saw_done or aborted_ws_loop:
+        if not saw_finish_reason or aborted_ws_loop:
             terminal = {
                 "id": last_id,
                 "object": "chat.completion.chunk",
                 "created": last_created,
                 "model": last_model,
-                "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                "choices": [{"index": 0, "delta": {}, "finish_reason": "length" if aborted_ws_loop else "stop"}],
             }
             yield f"data: {json.dumps(terminal, ensure_ascii=False)}\n\n".encode("utf-8")
         yield b"data: [DONE]\n\n"
@@ -190,20 +276,16 @@ def completion_to_sse_chunks(completion: dict[str, Any]) -> Iterator[bytes]:
     message = choice.get("message") or {}
     finish_reason = choice.get("finish_reason") or "stop"
 
-    # 1. Role announcement chunk
     yield _emit({"role": message.get("role", "assistant"), "content": ""})
 
-    # 2. Optional reasoning_content chunk
-    reasoning = message.get("reasoning_content")
+    reasoning = message.get("reasoning_content") or message.get("reasoning")
     if isinstance(reasoning, str) and reasoning:
-        yield _emit({"reasoning_content": reasoning})
+        yield _emit({"reasoning_content": reasoning, "reasoning": reasoning})
 
-    # 3. Optional text content chunk
     content = message.get("content")
     if isinstance(content, str) and content:
         yield _emit({"content": content})
 
-    # 4. Repaired tool_calls chunks
     tool_calls = message.get("tool_calls")
     if isinstance(tool_calls, list):
         for idx, tc in enumerate(tool_calls):
@@ -226,7 +308,6 @@ def completion_to_sse_chunks(completion: dict[str, Any]) -> Iterator[bytes]:
                 }
             )
 
-    # 5. Terminal chunk + optional usage
     terminal: dict[str, Any] = {
         "id": comp_id,
         "object": "chat.completion.chunk",

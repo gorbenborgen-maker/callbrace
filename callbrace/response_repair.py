@@ -730,6 +730,125 @@ def _extract_xml_nested_tool_call(
     ]
 
 
+
+_GEMMA4_CALL_RE = re.compile(
+    r"(?:<\|call(?:\|>|>|:))?\bcall:(?:[a-zA-Z0-9_.-]+:)?([a-zA-Z0-9_.-]+)\s*(\{)",
+    re.DOTALL,
+)
+_UNQUOTED_KEY_TOKEN_RE = re.compile(
+    r'"(?:\\.|[^"\\])*"|([\{,]\s*)([a-zA-Z_][a-zA-Z0-9_-]*)\s*:',
+)
+
+
+def _quote_unquoted_json_keys(raw_obj: str) -> str:
+    """Quote bare JS/Gemma4 object keys while leaving double-quoted string literals untouched."""
+    def _repl(m: re.Match[str]) -> str:
+        if m.group(1) is None:
+            return m.group(0)
+        return f'{m.group(1)}"{m.group(2)}":'
+    return _UNQUOTED_KEY_TOKEN_RE.sub(_repl, raw_obj)
+
+
+def _extract_gemma4_call_syntax(
+    text: str,
+    known_tools: dict[str, dict[str, Any]],
+    allow_fuzzy: bool,
+) -> tuple[list[dict[str, Any]], str]:
+    """Extract leaked Gemma 4 native `call:func{key:"val"}` or `<|call:func{key:<|"|>val<|"|>}|>`
+    tool calls (ollama/ollama#20578) without touching unrelated prose or unknown tool names.
+    """
+    if "call:" not in text:
+        return [], text
+
+    calls: list[dict[str, Any]] = []
+    spans: list[tuple[int, int]] = []
+
+    for m in _GEMMA4_CALL_RE.finditer(text):
+        raw_name = m.group(1)
+        matched_name, _ = _match_tool_name(raw_name, known_tools, allow_fuzzy)
+        if known_tools and matched_name not in known_tools:
+            continue
+
+        brace_start = m.start(2)
+        depth = 0
+        in_str = False
+        esc = False
+        end_idx = -1
+        i = brace_start
+        n = len(text)
+        while i < n:
+            # Treat Gemma 4 `<|"|>` as a quote delimiter during brace scanning
+            if text.startswith('<|"|>', i):
+                in_str = not in_str
+                i += 5
+                continue
+            ch = text[i]
+            if esc:
+                esc = False
+                i += 1
+                continue
+            if ch == "\\" and in_str:
+                esc = True
+                i += 1
+                continue
+            if ch == '"':
+                in_str = not in_str
+                i += 1
+                continue
+            if not in_str:
+                if ch == "{":
+                    depth += 1
+                elif ch == "}":
+                    depth -= 1
+                    if depth == 0:
+                        end_idx = i + 1
+                        break
+            i += 1
+        if end_idx == -1:
+            continue
+
+        raw_obj = text[brace_start:end_idx].replace('<|"|>', '"')
+        parsed, _ = repair_json_object(raw_obj)
+        if parsed is None:
+            quoted_obj = _quote_unquoted_json_keys(raw_obj)
+            parsed, _ = repair_json_object(quoted_obj)
+        if not isinstance(parsed, dict):
+            continue
+
+        span_start = m.start()
+        if span_start >= 2 and text[span_start - 2 : span_start] == "<|":
+            span_start -= 2
+        span_end = end_idx
+        if text.startswith("|>", span_end):
+            span_end += 2
+
+        calls.append(
+            {
+                "id": f"call_{uuid.uuid4().hex[:12]}",
+                "type": "function",
+                "function": {
+                    "name": matched_name,
+                    "arguments": json.dumps(parsed, ensure_ascii=False),
+                },
+            }
+        )
+        spans.append((span_start, span_end))
+
+    if not calls:
+        return [], text
+
+    parts: list[str] = []
+    cursor = 0
+    for s, e in spans:
+        if s > cursor:
+            parts.append(text[cursor:s])
+        cursor = max(cursor, e)
+    if cursor < len(text):
+        parts.append(text[cursor:])
+    remaining = "".join(parts).strip()
+    return calls, remaining
+
+
 def _apply_think_firewall(text: str) -> str:
     """Strict `</think>` one-way gate (fixes lmstudio-bug-tracker#1592).
 
@@ -818,6 +937,13 @@ def _extract_inline_tool_calls(
         if args_calls:
             rules.append(f"resp_extract_mistral_args_call_{source_tag}")
             return args_calls, remaining, rules
+
+    # 2c. Gemma 4 native `call:func{...}` leaks (ollama/ollama#20578)
+    if "call:" in cleaned:
+        g4_calls, remaining = _extract_gemma4_call_syntax(cleaned, known_tools, allow_fuzzy)
+        if g4_calls:
+            rules.append(f"resp_extract_gemma4_call_{source_tag}")
+            return g4_calls, remaining, rules
 
     # 3. Fenced ```...``` blocks (```json, ```tool_call, ```tool, plain ```) containing tool calls
     matched_spans: list[tuple[int, int]] = []

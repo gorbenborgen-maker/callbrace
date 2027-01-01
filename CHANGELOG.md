@@ -2,6 +2,25 @@
 
 All notable changes to CallBrace are documented in this file.
 
+## [2.3.0] - 2026-12-31
+
+Install directly from PyPI: `pip install callbrace` (or `uvx callbrace serve`)
+
+### Added
+- **Automatic No-Thinking Fallback & Cache (`compat_no_thinking_fallback` / `compat_no_thinking_cached`):** Automatically strips `think`/`reasoning_effort`/`enable_thinking` and retries when Ollama or another backend rejects a non-thinking model (e.g. `qwen2.5-coder:14b`, `gemma3:12b`) with HTTP 400 `"does not support thinking"`, then caches the model for Turn 2+.
+- **Ollama Native `num_ctx` & `keep_alive` Bridge + Non-Ollama Field Stripper (`--num-ctx`, `--keep-alive`):** When `num_ctx` or `keep_alive` is configured on an Ollama backend, CallBrace transparently bridges requests to Ollama's native `/api/chat` (preserving multimodal images, tools, and thinking) so Ollama never silently truncates context to 4K/8K on `/v1/chat/completions`; automatically strips Ollama-only fields (`num_ctx`, `keep_alive`, `options`) before forwarding to non-Ollama or cloud backends.
+- **Stateful `/v1/responses` (`previous_response_id`) + Codex `namespace` & `custom` (`apply_patch`) Support** *(live-verified with OpenAI Codex CLI `v0.180.0` on Ollama `qwen3:8b`)*: Local LRU + optional SQLite `ResponseStore` (`responses_db_path`) chains multi-turn `previous_response_id` conversations automatically, adds `GET`/`DELETE /v1/responses/{id}`, flattens Codex `type: "namespace"` MCP tool groups into `mcp__<server>__<tool>`, and translates Codex `type: "custom"` (`apply_patch`) tools bidirectionally.
+- **Unified Thinking/Reasoning Translator & Claude Code Compatibility** *(live-verified with Claude Code CLI on Ollama `qwen3:8b` and `qwen2.5-coder:14b`)*: Translates `thinking` (`adaptive`/`enabled`/`disabled` + `budget_tokens`), `output_config.effort`, and `reasoning_effort` per backend (`think`/`reasoning_effort` on Ollama, `chat_template_kwargs.enable_thinking` on `llama.cpp`/vLLM, `reasoning_effort` on LM Studio); safely filters Anthropic server-side tools without `input_schema` (`web_search_20250305`, `computer_*`); strips `x-anthropic-billing-header` system blocks; aliases `reasoning` <-> `reasoning_content`; normalizes double-counted `cache_read_input_tokens` in Anthropic `usage.input_tokens`; and emits non-empty thinking block signatures.
+- **JSON Schema Sanitizer v2 (`schema_sanitizer.py`):** Caps recursive `$ref` depth (CWE-674 crash protection), flattens `allOf`, merges `oneOf` with sibling `properties` and multi-object `oneOf` branches, converts `const` -> `enum`, degrades `patternProperties` -> `additionalProperties`, and strips GBNF-breaking regex `pattern` assertions (lookaheads/backreferences).
+- **KV-Safe `tool_result` Truncation & BM25 Dynamic Tool Pruning (`--max-tool-result-chars`, `--max-tools`):** Deterministically truncates oversized `tool_result` payloads (70% head + 30% tail) without busting KV prefix caches, and optionally prunes giant MCP toolboxes to top-K relevant tools via stdlib BM25 while preserving original tool order and pinned/forced tools.
+- **Ordered Fallback Chains, `target_model` Aliases & Agent Presets (`callbrace init-config --preset claude-code|codex`):** Routes can define ordered `fallback = [...]` backends/models for automatic failover on connect errors, timeouts, or 5xx/OOM responses, plus `target_model` role aliases (`claude-haiku*` -> 8B, `claude-sonnet*`/`opus*` -> 32B).
+- **P2 Reliability Repairs & Live Inspector KPIs:** Empty-content salvage from `reasoning`/`reasoning_content` (sync + streaming), XGrammar 128-char whitespace loop abort guard in SSE, Turn 2+ XML/malformed `tool_calls.arguments` history repair, Gemma 4 `call:func{...}` / `<|"|>` extractor, Harmony/`gpt-oss` GBNF `response_format` bypass, explicit backend `profile` config (replacing port-8000 heuristics), and live TPS / fallback recoveries / estimated cloud USD saved KPIs in `/_callbrace/stats` and `/_callbrace/ui`.
+- **Verified Live Client — Aider (`v0.86.2`):** Verified end-to-end with `ollama/qwen3:8b` through CallBrace; documented synthetic 50-MCP `--compact-tools` benchmark on `gemma3:12b` (`8,576 -> 3,883 prompt_tokens`, `-54.7%`, 31.5% faster prefill).
+
+### Security
+- **License:** Relicensed project from MIT to Apache License 2.0 (`LICENSE`, `pyproject.toml`, `README.md`).
+- **Supply-Chain Hardening:** Pinned all GitHub Actions in `.github/workflows/{ci,docker,publish}.yml` to verified 40-char commit SHAs with default `permissions: {}` and `persist-credentials: false`, enabled GitHub `pypi` environment reviewer protection, and activated `Protect main` branch ruleset.
+
 ## [2.2.0] - 2026-12-31
 
 Install directly from PyPI: `pip install callbrace` (or `uvx callbrace serve`)

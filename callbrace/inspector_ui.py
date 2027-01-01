@@ -271,6 +271,8 @@ def render_inspector_html() -> str:
       <div class="kpi"><div class="kpi-label">Clean Passes</div><div class="kpi-val c-green" id="kClean">0</div></div>
       <div class="kpi"><div class="kpi-label">Retry Recoveries</div><div class="kpi-val c-yellow" id="kRetries">0</div></div>
       <div class="kpi"><div class="kpi-label">Upstream Errors</div><div class="kpi-val c-red" id="kErrors">0</div></div>
+      <div class="kpi"><div class="kpi-label">Live TPS (avg)</div><div class="kpi-val c-cyan" id="kTps">0.0 tok/s</div></div>
+      <div class="kpi"><div class="kpi-label">Est. Cloud Saved</div><div class="kpi-val c-green" id="kSaved">$0.0000</div></div>
       <div class="kpi"><div class="kpi-label">Backends</div><div class="kpi-val" id="kBackends">1</div></div>
     </div>
 
@@ -343,13 +345,17 @@ def render_inspector_html() -> str:
         document.getElementById("kClean").textContent = stats.clean_passes ?? 0;
         document.getElementById("kRetries").textContent = stats.retry_recoveries ?? 0;
         document.getElementById("kErrors").textContent = stats.upstream_errors ?? 0;
+        const tps = Number(stats.last_tps ?? stats.avg_tps ?? 0).toFixed(1);
+        document.getElementById("kTps").textContent = `${{tps}} tok/s`;
+        const saved = Number(stats.estimated_cloud_usd_saved ?? 0).toFixed(4);
+        document.getElementById("kSaved").textContent = `$${{saved}}`;
         const backendCount = Object.keys(routes.backends || {{}}).length || 1;
         document.getElementById("kBackends").textContent = backendCount;
 
         const rules = stats.rules_applied || {{}};
         const ruleKeys = Object.keys(rules);
         document.getElementById("rulesBar").innerHTML = ruleKeys.length
-          ? ruleKeys.map(k => `<div class="rule-chip">${{esc(k)}}<span>${{rules[k]}}</span></div>`).join("")
+          ? ruleKeys.map(k => `<div class="rule-chip">${{esc(k)}}<span>${{Number(rules[k] || 0)}}</span></div>`).join("")
           : '<span class="rule-chip">No rules fired yet</span>';
 
         const list = document.getElementById("traceList");
@@ -364,7 +370,7 @@ def render_inspector_html() -> str:
             : '<span style="color:var(--muted)">clean pass</span>';
           const tokPrefix = t.prompt_tokens_estimated ? "~" : "";
           const tokBadge = t.prompt_tokens
-            ? `<span class="badge${{t.context_warning ? ' badge-warn' : ''}}">${{tokPrefix}}${{t.prompt_tokens}} tok</span>`
+            ? `<span class="badge${{t.context_warning ? ' badge-warn' : ''}}">${{tokPrefix}}${{Number(t.prompt_tokens || 0)}} tok</span>`
             : "";
           let kvBadge = "";
           if (t.prefix_cache_status === "hit") {{
@@ -388,13 +394,13 @@ def render_inspector_html() -> str:
             : "";
           return `
             <div class="trace-card${{isOpen}}" data-id="${{esc(t.id)}}">
-              <div class="trace-head" onclick="toggleCard('${{esc(t.id)}}')">
+              <div class="trace-head" data-action="toggle" data-id="${{esc(t.id)}}">
                 <div class="trace-meta">
                   <span class="pill pill-${{esc(t.outcome)}}">${{esc(t.outcome)}}</span>
                   <strong>${{esc(t.model)}}</strong>
                   <span style="color:var(--muted)">via ${{esc(t.backend)}}</span>
-                  <span style="color:var(--muted)">HTTP ${{t.status_code}}</span>
-                  <span style="color:var(--muted)">${{t.latency_ms}}ms</span>
+                  <span style="color:var(--muted)">HTTP ${{Number(t.status_code || 0)}}</span>
+                  <span style="color:var(--muted)">${{Number(t.latency_ms || 0)}}ms</span>
                   ${{tokBadge}}
                   ${{kvBadge}}
                   ${{loopBadge}}
@@ -411,8 +417,8 @@ def render_inspector_html() -> str:
                 <div class="trace-toolbar">
                   <div>${{rulesHtml}}</div>
                   <div style="display:flex;gap:6px;">
-                    <button class="btn-sm" onclick="event.stopPropagation(); exportTrace('${{esc(t.id)}}', 'copy', this)">Copy Sanitized Trace</button>
-                    <button class="btn-sm" onclick="event.stopPropagation(); exportTrace('${{esc(t.id)}}', 'download', this)">Download JSON</button>
+                    <button class="btn-sm" data-action="export" data-mode="copy" data-id="${{esc(t.id)}}">Copy Sanitized Trace</button>
+                    <button class="btn-sm" data-action="export" data-mode="download" data-id="${{esc(t.id)}}">Download JSON</button>
                   </div>
                 </div>
                 <div class="diff-grid">
@@ -436,9 +442,26 @@ def render_inspector_html() -> str:
 
     function toggleCard(id) {{
       if (openIds.has(id)) openIds.delete(id); else openIds.add(id);
-      const el = document.querySelector(`.trace-card[data-id="${{id}}"]`);
-      if (el) el.classList.toggle("open");
+      for (const el of document.querySelectorAll(".trace-card")) {{
+        if (el.dataset.id === id) {{
+          el.classList.toggle("open");
+          break;
+        }}
+      }}
     }}
+
+    document.getElementById("traceList").addEventListener("click", (ev) => {{
+      const exportBtn = ev.target.closest("[data-action='export']");
+      if (exportBtn) {{
+        ev.stopPropagation();
+        exportTrace(exportBtn.dataset.id || "", exportBtn.dataset.mode || "download", exportBtn);
+        return;
+      }}
+      const head = ev.target.closest("[data-action='toggle']");
+      if (head) {{
+        toggleCard(head.dataset.id || "");
+      }}
+    }});
 
     document.getElementById("pauseBtn").onclick = () => {{
       paused = !paused;

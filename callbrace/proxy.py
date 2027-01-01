@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import copy
 import hashlib
 import json
@@ -35,8 +36,23 @@ from .prompt_tools import (
 )
 from .request_normalizer import normalize_messages
 from .response_repair import repair_chat_response
+from .backend_compat import (
+    apply_harmony_gbnf_bypass,
+    is_no_thinking_400,
+    normalize_reasoning_response,
+    strip_thinking_fields,
+    ollama_native_to_openai_chat,
+    openai_chat_to_ollama_native,
+    should_use_ollama_native_chat,
+    strip_ollama_fields_for_non_ollama,
+    translate_thinking_params,
+)
+from .context_guard import prune_tools_by_relevance, truncate_tool_results
 from .responses_adapter import (
+    ResponseStore,
     chat_response_to_responses,
+    extract_custom_tool_names,
+    responses_output_to_chat_messages,
     responses_request_to_chat,
     responses_to_sse_chunks,
 )
@@ -649,12 +665,17 @@ def create_app(
 ) -> FastAPI:
     """Create and configure the CallBrace FastAPI application."""
     cfg = config or ProxyConfig()
-    stats = RepairStats()
+    stats = RepairStats(
+        cloud_cost_input_per_1m=cfg.cloud_cost_input_per_1m,
+        cloud_cost_output_per_1m=cfg.cloud_cost_output_per_1m,
+    )
     traces = TraceStore(maxlen=cfg.trace_history_size)
     reasoning_cache = _ReasoningCache(maxsize=512)
+    response_store = ResponseStore(max_entries=500, db_path=cfg.responses_db_path)
     prefix_tracker = _PrefixCacheTracker()
     trace_console = Console() if cfg.trace else None
     prompt_tools_models: set[str] = set()
+    no_thinking_models: set[str] = set()
     def _file_sig(path: str) -> tuple[int, int] | None:
         try:
             st = os.stat(path)
@@ -675,23 +696,39 @@ def create_app(
             client_kwargs["transport"] = transport
         return httpx.AsyncClient(**client_kwargs)
 
+    def _schedule_close_clients(retired: list[httpx.AsyncClient]) -> None:
+        for old_cli in retired:
+            try:
+                asyncio.get_running_loop().create_task(old_cli.aclose())
+            except RuntimeError:
+                pass
+
     def _sync_clients(app: FastAPI) -> None:
         clients: dict[str, httpx.AsyncClient] = getattr(app.state, "clients", {})
         if not clients:
             return
+        retired: list[httpx.AsyncClient] = []
         # Ensure default client points to current upstream
         if str(clients["default"].base_url).rstrip("/") != cfg.normalized_upstream:
+            retired.append(clients["default"])
             clients["default"] = _make_client(cfg.normalized_upstream, cfg.timeout)
             app.state.http = clients["default"]
         for name, target in cfg.backends.items():
             existing = clients.get(name)
             if existing is None or str(existing.base_url).rstrip("/") != target.normalized_url:
+                if existing is not None:
+                    retired.append(existing)
                 clients[name] = _make_client(
                     target.normalized_url,
                     target.timeout if target.timeout is not None else cfg.timeout,
                 )
+        for stale_name in [k for k in list(clients.keys()) if k != "default" and k not in cfg.backends]:
+            retired.append(clients.pop(stale_name))
+        if retired:
+            _schedule_close_clients(retired)
 
     def _maybe_hot_reload(app: FastAPI) -> bool:
+        nonlocal response_store
         if not cfg.config_path:
             return False
         sig = _file_sig(cfg.config_path)
@@ -703,6 +740,10 @@ def create_app(
             updated = load_config_from_toml(cfg.config_path)
             cfg.apply_hot_reload(updated)
             reload_state["sig"] = sig
+            stats.cloud_cost_input_per_1m = max(0.0, float(cfg.cloud_cost_input_per_1m))
+            stats.cloud_cost_output_per_1m = max(0.0, float(cfg.cloud_cost_output_per_1m))
+            if cfg.responses_db_path != response_store._db_path:
+                response_store = ResponseStore(max_entries=500, db_path=cfg.responses_db_path)
             _sync_clients(app)
             logger.info("Hot-reloaded config from %s", cfg.config_path)
             return True
@@ -776,7 +817,7 @@ def create_app(
         if cfg.sanitize_schemas and has_tools:
             clean_tools, schema_rules = sanitize_tools(
                 upstream_payload.get("tools"),
-                strip_strict=(route.strip_strict_schema and "vllm" not in route.backend_name.lower() and ":8000" not in route.upstream_url),
+                strip_strict=(route.strip_strict_schema and route.backend_profile != "vllm"),
                 compact_descriptions=route.compact_tools,
                 canonicalize=cfg.canonicalize_tools,
             )
@@ -811,24 +852,195 @@ def create_app(
             if reasoning_cache.reinject_into_messages(upstream_payload["messages"]):
                 applied_rules.append("proxy_reinject_reasoning_content")
 
+        # 2c. KV-safe deterministic tool_result truncation
+        if route.max_tool_result_chars > 0 and isinstance(upstream_payload.get("messages"), list):
+            trunc_msgs, trunc_rules = truncate_tool_results(
+                upstream_payload["messages"], route.max_tool_result_chars
+            )
+            upstream_payload["messages"] = trunc_msgs
+            applied_rules.extend(trunc_rules)
+
+        # 2d. Dynamic BM25 tool pruning for huge MCP suites
+        if has_tools and route.max_tools > 0 and isinstance(upstream_payload.get("tools"), list):
+            pruned_tools, prune_rules = prune_tools_by_relevance(
+                upstream_payload["tools"],
+                upstream_payload.get("messages") or [],
+                route.max_tools,
+                tool_choice=upstream_payload.get("tool_choice"),
+            )
+            upstream_payload["tools"] = pruned_tools
+            effective_tools = copy.deepcopy(pruned_tools)
+            applied_rules.extend(prune_rules)
+
+        # 2e. Unified Thinking/Reasoning translator, Ollama field stripping, and Harmony GBNF bypass
+        raw_thinking_fields = {
+            k: copy.deepcopy(upstream_payload[k])
+            for k in ("thinking", "output_config", "reasoning", "reasoning_effort")
+            if k in upstream_payload
+        }
+        thinking_rules, thinking_disabled = translate_thinking_params(
+            upstream_payload, route.backend_profile
+        )
+        applied_rules.extend(thinking_rules)
+        applied_rules.extend(
+            strip_ollama_fields_for_non_ollama(upstream_payload, route.backend_profile)
+        )
+        applied_rules.extend(
+            apply_harmony_gbnf_bypass(upstream_payload, route.upstream_model, route.backend_profile)
+        )
+        use_ollama_native = should_use_ollama_native_chat(
+            upstream_payload,
+            profile=route.backend_profile,
+            num_ctx=route.num_ctx,
+            keep_alive=route.keep_alive,
+        )
+
         est_prompt_tokens = estimate_prompt_tokens(upstream_payload)
         cache_key = f"{route.backend_name}:{route.upstream_model}"
+        if cache_key in no_thinking_models:
+            upstream_payload = strip_thinking_fields(upstream_payload)
+            applied_rules.append("compat_no_thinking_cached")
         kv_status, kv_diff = prefix_tracker.check(cache_key, upstream_payload)
 
         headers = _build_upstream_headers(request, route)
         clients: dict[str, httpx.AsyncClient] = request.app.state.clients
         client = clients.get(route.backend_name, clients["default"])
+        fallback_recovered = False
 
         def _err_return(resp: Response) -> Response | tuple[dict[str, Any] | None, dict[str, str], Response | None]:
             if return_json_tuple:
                 return None, {}, resp
             return resp
 
-        # Fast streaming pass-through when there are no tools and no JSON response_format (or unstream_tools is disabled)
+        async def _send_upstream_once(
+            active_client: httpx.AsyncClient,
+            active_route: ResolvedRoute,
+            active_headers: dict[str, str],
+            active_payload: dict[str, Any],
+        ) -> tuple[httpx.Response, dict[str, Any] | None]:
+            if should_use_ollama_native_chat(
+                active_payload,
+                profile=active_route.backend_profile,
+                num_ctx=active_route.num_ctx,
+                keep_alive=active_route.keep_alive,
+            ):
+                native_body = openai_chat_to_ollama_native(
+                    active_payload,
+                    num_ctx=active_route.num_ctx,
+                    keep_alive=active_route.keep_alive,
+                )
+                r = await active_client.post("/api/chat", json=native_body, headers=active_headers)
+                if r.status_code < 400:
+                    try:
+                        ollama_body = r.json()
+                    except Exception:
+                        return r, None
+                    if not isinstance(ollama_body, dict):
+                        return r, None
+                    applied_rules.append("compat_ollama_native_num_ctx")
+                    return r, ollama_native_to_openai_chat(ollama_body, req_model=active_route.upstream_model)
+                return r, None
+            r = await active_client.post("/v1/chat/completions", json=active_payload, headers=active_headers)
+            return r, None
+
+        async def _try_fallback_chain(last_err_desc: str) -> tuple[httpx.Response | None, dict[str, Any] | None]:
+            nonlocal route, client, headers, fallback_recovered, thinking_disabled
+            if not route.fallback:
+                return None, None
+            for fb_spec in route.fallback:
+                fb_query = f"{fb_spec}/{route.upstream_model}" if fb_spec in cfg.backends else fb_spec
+                fb_route = cfg.resolve_route(fb_query)
+                fb_client = clients.get(fb_route.backend_name, clients["default"])
+                fb_headers = _build_upstream_headers(request, fb_route)
+                fb_payload = copy.deepcopy(upstream_payload)
+                fb_payload["model"] = fb_route.upstream_model
+                fb_payload["stream"] = False
+                for tk in ("chat_template_kwargs", "think", "reasoning_effort", "thinking", "output_config", "reasoning"):
+                    fb_payload.pop(tk, None)
+                for tk, tv in raw_thinking_fields.items():
+                    fb_payload[tk] = copy.deepcopy(tv)
+                fb_thinking_rules, fb_thinking_disabled = translate_thinking_params(
+                    fb_payload, fb_route.backend_profile
+                )
+                strip_ollama_fields_for_non_ollama(fb_payload, fb_route.backend_profile)
+                try:
+                    fb_resp, fb_json = await _send_upstream_once(fb_client, fb_route, fb_headers, fb_payload)
+                    if fb_resp.status_code < 400:
+                        if fb_json is None:
+                            try:
+                                fb_json = fb_resp.json()
+                            except Exception:
+                                continue
+                        route = fb_route
+                        client = fb_client
+                        headers = fb_headers
+                        thinking_disabled = fb_thinking_disabled
+                        fallback_recovered = True
+                        applied_rules.extend(fb_thinking_rules)
+                        applied_rules.append("route_fallback_recovered")
+                        return fb_resp, fb_json
+                except httpx.HTTPError as fb_exc:
+                    logger.debug("Fallback '%s' failed after '%s': %s", fb_spec, last_err_desc, fb_exc)
+            return None, None
+
+        def _stream_fallback_recovery(fb_json: dict[str, Any]) -> StreamingResponse:
+            applied_rules.extend(
+                normalize_reasoning_response(fb_json, thinking_disabled=thinking_disabled)
+            )
+            if isinstance(fb_json, dict) and route.upstream_model != model:
+                fb_json["model"] = model
+            fb_prompt_toks, fb_comp_toks, fb_toks_est = _extract_usage_tokens(fb_json, est_prompt_tokens)
+            fb_latency_ms = (time.perf_counter() - t0) * 1000.0
+            fb_ctx_lim, fb_ctx_warn = detect_context_warning(
+                fb_prompt_toks, route.upstream_url, cfg.context_warn_threshold
+            )
+            fb_unique = list(dict.fromkeys(applied_rules))
+            stats.record(
+                model=model,
+                has_tools=has_tools,
+                rules=fb_unique,
+                fallback_recovered=True,
+                prompt_tokens=fb_prompt_toks,
+                completion_tokens=fb_comp_toks,
+                latency_seconds=fb_latency_ms / 1000.0,
+                is_cloud=(route.backend_profile == "cloud"),
+            )
+            _record_trace(
+                model=model,
+                upstream_model=route.upstream_model,
+                backend=route.backend_name,
+                status_code=200,
+                latency_ms=fb_latency_ms,
+                has_tools=has_tools,
+                stream=True,
+                rules=fb_unique,
+                repaired_preview=summarize_message_preview(fb_json),
+                prompt_tokens=fb_prompt_toks,
+                completion_tokens=fb_comp_toks,
+                prompt_tokens_estimated=fb_toks_est,
+                context_limit=fb_ctx_lim,
+                context_warning=fb_ctx_warn,
+                prefix_cache_status=kv_status,
+                prefix_cache_diff=kv_diff,
+            )
+            return StreamingResponse(
+                completion_to_sse_chunks(fb_json),
+                status_code=200,
+                media_type="text/event-stream",
+                headers={
+                    "X-CallBrace-Repaired": "true" if fb_unique else "false",
+                    "X-CallBrace-Rules": ",".join(fb_unique),
+                    "X-CallBrace-Backend": route.backend_name,
+                    "X-CallBrace-Prefix-Cache": kv_status,
+                },
+            )
+
+        # Fast streaming pass-through when there are no tools, no JSON response_format, and no Ollama native bridge
         if (
             not return_json_tuple
             and client_wants_stream
             and not has_rf
+            and not use_ollama_native
             and (not has_tools or not route.unstream_tools)
         ):
             upstream_req = client.build_request(
@@ -837,11 +1049,20 @@ def create_app(
             try:
                 upstream_resp = await client.send(upstream_req, stream=True)
             except httpx.HTTPError as exc:
+                fb_resp, fb_json = await _try_fallback_chain(str(exc))
+                if fb_resp is not None and fb_json is not None:
+                    return _stream_fallback_recovery(fb_json)
                 latency_ms = (time.perf_counter() - t0) * 1000.0
                 ctx_lim, ctx_warn = detect_context_warning(
                     est_prompt_tokens, route.upstream_url, cfg.context_warn_threshold
                 )
-                stats.record(model=model, has_tools=has_tools, rules=applied_rules, upstream_error=True)
+                stats.record(
+                    model=model,
+                    has_tools=has_tools,
+                    rules=applied_rules,
+                    upstream_error=True,
+                    is_cloud=(route.backend_profile == "cloud"),
+                )
                 _record_trace(
                     model=model,
                     upstream_model=route.upstream_model,
@@ -867,11 +1088,21 @@ def create_app(
             if upstream_resp.status_code >= 400:
                 body_bytes = await upstream_resp.aread()
                 await upstream_resp.aclose()
+                if upstream_resp.status_code >= 500 and route.fallback:
+                    fb_resp, fb_json = await _try_fallback_chain(f"HTTP {upstream_resp.status_code}")
+                    if fb_resp is not None and fb_json is not None:
+                        return _stream_fallback_recovery(fb_json)
                 latency_ms = (time.perf_counter() - t0) * 1000.0
                 ctx_lim, ctx_warn = detect_context_warning(
                     est_prompt_tokens, route.upstream_url, cfg.context_warn_threshold
                 )
-                stats.record(model=model, has_tools=has_tools, rules=applied_rules, upstream_error=True)
+                stats.record(
+                    model=model,
+                    has_tools=has_tools,
+                    rules=applied_rules,
+                    upstream_error=True,
+                    is_cloud=(route.backend_profile == "cloud"),
+                )
                 _record_trace(
                     model=model,
                     upstream_model=route.upstream_model,
@@ -899,7 +1130,14 @@ def create_app(
             ctx_lim, ctx_warn = detect_context_warning(
                 est_prompt_tokens, route.upstream_url, cfg.context_warn_threshold
             )
-            stats.record(model=model, has_tools=has_tools, rules=applied_rules)
+            stats.record(
+                model=model,
+                has_tools=has_tools,
+                rules=applied_rules,
+                prompt_tokens=est_prompt_tokens,
+                latency_seconds=latency_ms / 1000.0,
+                is_cloud=(route.backend_profile == "cloud"),
+            )
             _record_trace(
                 model=model,
                 upstream_model=route.upstream_model,
@@ -921,7 +1159,9 @@ def create_app(
             async def _stream_passthrough():
                 try:
                     async for chunk in guard_sse_line_stream(
-                        upstream_resp.aiter_lines(), fallback_model=model
+                        upstream_resp.aiter_lines(),
+                        fallback_model=model,
+                        thinking_disabled=thinking_disabled,
                     ):
                         yield chunk
                 finally:
@@ -963,6 +1203,7 @@ def create_app(
         can_smart_stream = (
             not return_json_tuple
             and client_wants_stream
+            and not use_ollama_native
             and has_tools
             and route.unstream_tools
             and route.smart_stream
@@ -975,33 +1216,50 @@ def create_app(
             stream_req = client.build_request(
                 "POST", "/v1/chat/completions", json=upstream_payload, headers=headers
             )
+            stream_resp = None
             try:
                 stream_resp = await client.send(stream_req, stream=True)
             except httpx.HTTPError as exc:
-                latency_ms = (time.perf_counter() - t0) * 1000.0
-                stats.record(model=model, has_tools=has_tools, rules=applied_rules, upstream_error=True)
-                _record_trace(
-                    model=model,
-                    upstream_model=route.upstream_model,
-                    backend=route.backend_name,
-                    status_code=502,
-                    latency_ms=latency_ms,
-                    has_tools=has_tools,
-                    stream=True,
-                    rules=applied_rules,
-                    raw_preview=str(exc),
-                    prompt_tokens=est_prompt_tokens,
-                    prompt_tokens_estimated=True,
-                    prefix_cache_status=kv_status,
-                    prefix_cache_diff=kv_diff,
-                )
-                return JSONResponse(
-                    status_code=502,
-                    content={"error": {"message": f"Upstream connection error: {exc}", "type": "upstream_error"}},
-                )
+                fb_resp, fb_json = await _try_fallback_chain(str(exc))
+                if fb_resp is not None and fb_json is not None:
+                    upstream_resp = fb_resp
+                    resp_json = fb_json
+                else:
+                    latency_ms = (time.perf_counter() - t0) * 1000.0
+                    stats.record(
+                        model=model,
+                        has_tools=has_tools,
+                        rules=applied_rules,
+                        upstream_error=True,
+                        is_cloud=(route.backend_profile == "cloud"),
+                    )
+                    _record_trace(
+                        model=model,
+                        upstream_model=route.upstream_model,
+                        backend=route.backend_name,
+                        status_code=502,
+                        latency_ms=latency_ms,
+                        has_tools=has_tools,
+                        stream=True,
+                        rules=applied_rules,
+                        raw_preview=str(exc),
+                        prompt_tokens=est_prompt_tokens,
+                        prompt_tokens_estimated=True,
+                        prefix_cache_status=kv_status,
+                        prefix_cache_diff=kv_diff,
+                    )
+                    return JSONResponse(
+                        status_code=502,
+                        content={"error": {"message": f"Upstream connection error: {exc}", "type": "upstream_error"}},
+                    )
 
-            ctype = stream_resp.headers.get("content-type", "").lower()
-            if stream_resp.status_code >= 400 or "text/event-stream" not in ctype:
+            if stream_resp is not None:
+                ctype = stream_resp.headers.get("content-type", "").lower()
+            else:
+                ctype = ""
+            if stream_resp is None:
+                pass
+            elif stream_resp.status_code >= 400 or "text/event-stream" not in ctype:
                 await stream_resp.aread()
                 await stream_resp.aclose()
                 upstream_resp = stream_resp
@@ -1058,7 +1316,14 @@ def create_app(
                     ctx_lim, ctx_warn = detect_context_warning(
                         est_prompt_tokens, route.upstream_url, cfg.context_warn_threshold
                     )
-                    stats.record(model=model, has_tools=has_tools, rules=unique_rules)
+                    stats.record(
+                        model=model,
+                        has_tools=has_tools,
+                        rules=unique_rules,
+                        prompt_tokens=est_prompt_tokens,
+                        latency_seconds=latency_ms / 1000.0,
+                        is_cloud=(route.backend_profile == "cloud"),
+                    )
                     _record_trace(
                         model=model,
                         upstream_model=route.upstream_model,
@@ -1081,7 +1346,11 @@ def create_app(
                         try:
                             for b in buffered_raw:
                                 yield b
-                            async for chunk in guard_sse_line_stream(line_iter, fallback_model=model):
+                            async for chunk in guard_sse_line_stream(
+                                line_iter,
+                                fallback_model=model,
+                                thinking_disabled=thinking_disabled,
+                            ):
                                 yield chunk
                         finally:
                             await stream_resp.aclose()
@@ -1116,7 +1385,7 @@ def create_app(
                     applied_rules.append("proxy_smart_stream_buffered")
                     resp_json = _assemble_sse_events(parsed_events, route.upstream_model)
 
-        # Standard non-streaming upstream call (including unstreamed tool/structured bridge)
+        # Standard non-streaming upstream call (including unstreamed tool/structured bridge & Ollama native /api/chat)
         if resp_json is None and upstream_resp is None:
             if return_json_tuple:
                 upstream_payload["stream"] = False
@@ -1126,45 +1395,89 @@ def create_app(
             elif client_wants_stream and has_rf:
                 upstream_payload["stream"] = False
                 applied_rules.append("proxy_unstream_structured_bridge")
+            elif client_wants_stream and use_ollama_native:
+                upstream_payload["stream"] = False
 
             try:
-                upstream_resp = await client.post(
-                    "/v1/chat/completions", json=upstream_payload, headers=headers
+                upstream_resp, resp_json = await _send_upstream_once(
+                    client, route, headers, upstream_payload
                 )
             except httpx.HTTPError as exc:
-                latency_ms = (time.perf_counter() - t0) * 1000.0
-                ctx_lim, ctx_warn = detect_context_warning(
-                    est_prompt_tokens, route.upstream_url, cfg.context_warn_threshold
-                )
-                stats.record(model=model, has_tools=has_tools, rules=applied_rules, upstream_error=True)
-                _record_trace(
-                    model=model,
-                    upstream_model=route.upstream_model,
-                    backend=route.backend_name,
-                    status_code=502,
-                    latency_ms=latency_ms,
-                    has_tools=has_tools,
-                    stream=client_wants_stream,
-                    rules=applied_rules,
-                    raw_preview=str(exc),
-                    prompt_tokens=est_prompt_tokens,
-                    prompt_tokens_estimated=True,
-                    context_limit=ctx_lim,
-                    context_warning=ctx_warn,
-                    prefix_cache_status=kv_status,
-                    prefix_cache_diff=kv_diff,
-                )
-                return _err_return(
-                    JSONResponse(
-                        status_code=502,
-                        content={"error": {"message": f"Upstream connection error: {exc}", "type": "upstream_error"}},
+                fb_resp, fb_json = await _try_fallback_chain(str(exc))
+                if fb_resp is not None:
+                    upstream_resp = fb_resp
+                    resp_json = fb_json
+                else:
+                    latency_ms = (time.perf_counter() - t0) * 1000.0
+                    ctx_lim, ctx_warn = detect_context_warning(
+                        est_prompt_tokens, route.upstream_url, cfg.context_warn_threshold
                     )
-                )
+                    stats.record(model=model, has_tools=has_tools, rules=applied_rules, upstream_error=True)
+                    _record_trace(
+                        model=model,
+                        upstream_model=route.upstream_model,
+                        backend=route.backend_name,
+                        status_code=502,
+                        latency_ms=latency_ms,
+                        has_tools=has_tools,
+                        stream=client_wants_stream,
+                        rules=applied_rules,
+                        raw_preview=str(exc),
+                        prompt_tokens=est_prompt_tokens,
+                        prompt_tokens_estimated=True,
+                        context_limit=ctx_lim,
+                        context_warning=ctx_warn,
+                        prefix_cache_status=kv_status,
+                        prefix_cache_diff=kv_diff,
+                    )
+                    return _err_return(
+                        JSONResponse(
+                            status_code=502,
+                            content={"error": {"message": f"Upstream connection error: {exc}", "type": "upstream_error"}},
+                        )
+                    )
 
         if resp_json is None and upstream_resp is not None:
+            # 2.0 Automatic no-thinking fallback if upstream returns HTTP 400 "does not support thinking"
+            if is_no_thinking_400(upstream_resp.status_code, upstream_resp.text):
+                raw_preview_before_repair = f"HTTP {upstream_resp.status_code}: {upstream_resp.text[:500]}"
+                no_thinking_models.add(cache_key)
+                upstream_payload = strip_thinking_fields(upstream_payload)
+                applied_rules.append("compat_no_thinking_fallback")
+                try:
+                    upstream_resp, resp_json = await _send_upstream_once(
+                        client, route, headers, upstream_payload
+                    )
+                except httpx.HTTPError as exc:
+                    latency_ms = (time.perf_counter() - t0) * 1000.0
+                    stats.record(model=model, has_tools=has_tools, rules=applied_rules, upstream_error=True)
+                    _record_trace(
+                        model=model,
+                        upstream_model=route.upstream_model,
+                        backend=route.backend_name,
+                        status_code=502,
+                        latency_ms=latency_ms,
+                        has_tools=has_tools,
+                        stream=client_wants_stream,
+                        rules=applied_rules,
+                        raw_preview=str(exc),
+                        prompt_tokens=est_prompt_tokens,
+                        prompt_tokens_estimated=True,
+                        prefix_cache_status=kv_status,
+                        prefix_cache_diff=kv_diff,
+                    )
+                    return _err_return(
+                        JSONResponse(
+                            status_code=502,
+                            content={"error": {"message": f"Upstream connection error: {exc}", "type": "upstream_error"}},
+                        )
+                    )
+
             # 2a. Automatic prompt-tools fallback if upstream returns HTTP 400 "does not support tools"
             if (
-                has_tools
+                resp_json is None
+                and upstream_resp is not None
+                and has_tools
                 and not used_prompt_tools
                 and is_no_tools_400(upstream_resp.status_code, upstream_resp.text)
             ):
@@ -1175,8 +1488,8 @@ def create_app(
                 applied_rules.append("proxy_prompt_tools_fallback")
                 used_prompt_tools = True
                 try:
-                    upstream_resp = await client.post(
-                        "/v1/chat/completions", json=upstream_payload, headers=headers
+                    upstream_resp, resp_json = await _send_upstream_once(
+                        client, route, headers, upstream_payload
                     )
                 except httpx.HTTPError as exc:
                     latency_ms = (time.perf_counter() - t0) * 1000.0
@@ -1215,18 +1528,25 @@ def create_app(
                     upstream_payload, upstream_resp.text
                 )
                 try:
-                    retry_resp = await client.post(
-                        "/v1/chat/completions", json=retry_payload, headers=headers
+                    retry_resp, retry_json = await _send_upstream_once(
+                        client, route, headers, retry_payload
                     )
                     if retry_resp.status_code < 400:
                         upstream_resp = retry_resp
+                        resp_json = retry_json
                         used_prompt_tools = True
                         applied_rules.append("proxy_upstream_500_prompt_fallback")
                         retry_succeeded = True
                 except httpx.HTTPError as exc:
                     logger.debug("Upstream 500 prompt-fallback retry failed: %s", exc)
 
-            if upstream_resp.status_code >= 400:
+            if upstream_resp.status_code >= 500 and route.fallback and not fallback_recovered:
+                fb_resp, fb_json = await _try_fallback_chain(f"HTTP {upstream_resp.status_code}")
+                if fb_resp is not None:
+                    upstream_resp = fb_resp
+                    resp_json = fb_json
+
+            if resp_json is None and upstream_resp.status_code >= 400:
                 latency_ms = (time.perf_counter() - t0) * 1000.0
                 ctx_lim, ctx_warn = detect_context_warning(
                     est_prompt_tokens, route.upstream_url, cfg.context_warn_threshold
@@ -1264,39 +1584,44 @@ def create_app(
                     )
                 )
 
-            try:
-                resp_json = upstream_resp.json()
-            except Exception:
-                latency_ms = (time.perf_counter() - t0) * 1000.0
-                stats.record(model=model, has_tools=has_tools, rules=applied_rules, upstream_error=True)
-                _record_trace(
-                    model=model,
-                    upstream_model=route.upstream_model,
-                    backend=route.backend_name,
-                    status_code=upstream_resp.status_code,
-                    latency_ms=latency_ms,
-                    has_tools=has_tools,
-                    stream=client_wants_stream,
-                    rules=applied_rules,
-                    raw_preview=upstream_resp.text[:800],
-                    prompt_tokens=est_prompt_tokens,
-                    prompt_tokens_estimated=True,
-                    prefix_cache_status=kv_status,
-                    prefix_cache_diff=kv_diff,
-                )
-                return _err_return(
-                    Response(
-                        content=upstream_resp.content,
+            if resp_json is None:
+                try:
+                    resp_json = upstream_resp.json()
+                except Exception:
+                    latency_ms = (time.perf_counter() - t0) * 1000.0
+                    stats.record(model=model, has_tools=has_tools, rules=applied_rules, upstream_error=True)
+                    _record_trace(
+                        model=model,
+                        upstream_model=route.upstream_model,
+                        backend=route.backend_name,
                         status_code=upstream_resp.status_code,
-                        media_type=upstream_resp.headers.get("content-type", "application/json"),
+                        latency_ms=latency_ms,
+                        has_tools=has_tools,
+                        stream=client_wants_stream,
+                        rules=applied_rules,
+                        raw_preview=upstream_resp.text[:800],
+                        prompt_tokens=est_prompt_tokens,
+                        prompt_tokens_estimated=True,
+                        prefix_cache_status=kv_status,
+                        prefix_cache_diff=kv_diff,
                     )
-                )
+                    return _err_return(
+                        Response(
+                            content=upstream_resp.content,
+                            status_code=upstream_resp.status_code,
+                            media_type=upstream_resp.headers.get("content-type", "application/json"),
+                        )
+                    )
 
         if not raw_preview_before_repair:
             raw_preview_before_repair = summarize_message_preview(resp_json)
 
         # 3. Response-side repair + validation (tools + tool_choice + Structured Outputs)
         validation_errors: list[str] = []
+        if resp_json is not None:
+            applied_rules.extend(
+                normalize_reasoning_response(resp_json, thinking_disabled=thinking_disabled)
+            )
 
         if cfg.repair_responses and has_tools and resp_json is not None:
             allow_extract = cfg.extract_inline_calls and (choice_mode != "none")
@@ -1317,11 +1642,12 @@ def create_app(
                     upstream_payload, used_prompt_tools=used_prompt_tools
                 )
                 try:
-                    retry_resp = await client.post(
-                        "/v1/chat/completions", json=empty_retry_payload, headers=headers
+                    retry_resp, retry_json = await _send_upstream_once(
+                        client, route, headers, empty_retry_payload
                     )
                     if retry_resp.status_code < 400:
-                        retry_json = retry_resp.json()
+                        if retry_json is None:
+                            retry_json = retry_resp.json()
                         repaired_retry, retry_rules, retry_errors = repair_chat_response(
                             retry_json,
                             effective_tools,
@@ -1351,11 +1677,12 @@ def create_app(
                     used_prompt_tools=used_prompt_tools,
                 )
                 try:
-                    retry_resp = await client.post(
-                        "/v1/chat/completions", json=retry_payload, headers=headers
+                    retry_resp, retry_json = await _send_upstream_once(
+                        client, route, headers, retry_payload
                     )
                     if retry_resp.status_code < 400:
-                        retry_json = retry_resp.json()
+                        if retry_json is None:
+                            retry_json = retry_resp.json()
                         repaired_retry, retry_rules, retry_errors = repair_chat_response(
                             retry_json,
                             effective_tools,
@@ -1388,11 +1715,12 @@ def create_app(
                     upstream_payload, resp_json, rf_errors
                 )
                 try:
-                    retry_resp = await client.post(
-                        "/v1/chat/completions", json=rf_retry_payload, headers=headers
+                    retry_resp, retry_json = await _send_upstream_once(
+                        client, route, headers, rf_retry_payload
                     )
                     if retry_resp.status_code < 400:
-                        retry_json = retry_resp.json()
+                        if retry_json is None:
+                            retry_json = retry_resp.json()
                         repaired_rf, retry_rf_rules, retry_rf_errors = repair_structured_response(
                             retry_json, effective_rf
                         )
@@ -1438,6 +1766,11 @@ def create_app(
             rules=unique_rules,
             retried=retried,
             retry_succeeded=retry_succeeded,
+            fallback_recovered=fallback_recovered,
+            prompt_tokens=prompt_toks,
+            completion_tokens=completion_toks,
+            latency_seconds=latency_ms / 1000.0,
+            is_cloud=(route.backend_profile == "cloud"),
         )
         _record_trace(
             model=model,
@@ -1513,6 +1846,7 @@ def create_app(
             "backends": {
                 name: {
                     "url": target.normalized_url,
+                    "profile": target.profile,
                     "strip_prefix": target.strip_prefix,
                     "has_api_key": bool(target.api_key),
                 }
@@ -1522,6 +1856,7 @@ def create_app(
                 {
                     "pattern": ov.pattern,
                     "backend": ov.backend,
+                    "target_model": ov.target_model,
                     "prompt_tools": ov.prompt_tools,
                     "max_retries": ov.max_retries,
                     "unstream_tools": ov.unstream_tools,
@@ -1529,6 +1864,11 @@ def create_app(
                     "compact_tools": ov.compact_tools,
                     "strip_strict_schema": ov.strip_strict_schema,
                     "loop_guard_max": ov.loop_guard_max,
+                    "num_ctx": ov.num_ctx,
+                    "keep_alive": ov.keep_alive,
+                    "max_tool_result_chars": ov.max_tool_result_chars,
+                    "max_tools": ov.max_tools,
+                    "fallback": list(ov.fallback),
                 }
                 for ov in cfg.model_overrides
             ],
@@ -1629,6 +1969,26 @@ def create_app(
         assert isinstance(result, Response)
         return result
 
+    @app.get("/v1/responses/{response_id}")
+    async def get_openai_response(response_id: str) -> Response:
+        rec = response_store.get(response_id)
+        if rec is None:
+            return JSONResponse(
+                status_code=404,
+                content={"error": {"message": f"Response '{response_id}' not found.", "type": "invalid_request_error", "code": "not_found", "param": "response_id"}},
+            )
+        return JSONResponse(content=rec["response"], status_code=200)
+
+    @app.delete("/v1/responses/{response_id}")
+    async def delete_openai_response(response_id: str) -> Response:
+        removed = response_store.delete(response_id)
+        if not removed:
+            return JSONResponse(
+                status_code=404,
+                content={"error": {"message": f"Response '{response_id}' not found.", "type": "invalid_request_error", "code": "not_found", "param": "response_id"}},
+            )
+        return JSONResponse(content={"id": response_id, "object": "response.deleted", "deleted": True}, status_code=200)
+
     @app.post("/v1/responses")
     async def openai_responses(request: Request) -> Response:
         try:
@@ -1643,23 +2003,38 @@ def create_app(
                 status_code=400,
                 content={"error": {"message": "Request body must be a JSON object.", "type": "invalid_request_error", "code": "invalid_body", "param": None}},
             )
-        prev_id = body.get("previous_response_id")
-        if isinstance(prev_id, str) and prev_id.strip():
-            return JSONResponse(
-                status_code=400,
-                content={
-                    "error": {
-                        "message": "CallBrace is a stateless proxy and does not store previous_response_id history. Pass the full conversation in `input` instead.",
-                        "type": "invalid_request_error",
-                        "code": "unsupported_parameter",
-                        "param": "previous_response_id",
-                    }
-                },
+        prev_id_raw = body.get("previous_response_id")
+        prev_id = prev_id_raw.strip() if isinstance(prev_id_raw, str) and prev_id_raw.strip() else None
+        prior_messages: list[dict[str, Any]] | None = None
+        prior_custom_tools: set[str] = set()
+        if prev_id:
+            prior_rec = response_store.get(prev_id)
+            if prior_rec is None:
+                return JSONResponse(
+                    status_code=400,
+                    content={
+                        "error": {
+                            "message": f"Previous response '{prev_id}' not found in CallBrace response store.",
+                            "type": "invalid_request_error",
+                            "code": "previous_response_not_found",
+                            "param": "previous_response_id",
+                        }
+                    },
+                )
+            prior_messages = list(prior_rec.get("messages") or []) + responses_output_to_chat_messages(
+                (prior_rec.get("response") or {}).get("output") or []
             )
+            prior_custom_tools = set(prior_rec.get("custom_tool_names") or [])
+
         wants_stream = bool(body.get("stream", False))
         req_model = str(body.get("model", "unknown"))
         parallel_tc = bool(body.get("parallel_tool_calls", True))
-        chat_payload, adapter_rules = responses_request_to_chat(body)
+        should_store = body.get("store", True) is not False
+        chat_payload, adapter_rules = responses_request_to_chat(
+            body, prior_messages=prior_messages
+        )
+        custom_tool_names = extract_custom_tool_names(body)
+        all_custom_tools = custom_tool_names | prior_custom_tools
         resp_json, resp_headers, err_resp = await _run_chat_pipeline(
             chat_payload,
             request,
@@ -1678,8 +2053,17 @@ def create_app(
             resp_json,
             req_model=req_model,
             parallel_tool_calls=parallel_tc,
-            previous_response_id=None,
+            previous_response_id=prev_id,
+            store=should_store,
+            custom_tool_names=all_custom_tools,
         )
+        if should_store:
+            response_store.save(
+                out_obj["id"],
+                messages=chat_payload["messages"],
+                response_obj=out_obj,
+                custom_tool_names=all_custom_tools,
+            )
         if wants_stream:
             return StreamingResponse(
                 responses_to_sse_chunks(out_obj),

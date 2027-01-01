@@ -20,6 +20,7 @@ from .config import (
     EXAMPLE_CONFIG_TOML,
     ProxyConfig,
     generate_detected_config_toml,
+    generate_preset_config_toml,
     load_config_from_toml,
 )
 from .proxy import create_app
@@ -225,7 +226,47 @@ def build_parser() -> argparse.ArgumentParser:
     p_serve.add_argument(
         "--compact-tools",
         action="store_true",
-        help="MCP Schema Diet: compress verbose tool/parameter descriptions to save 30-60%% prompt tokens",
+        help="MCP Schema Diet: compress verbose tool/parameter descriptions to reduce prompt tokens",
+    )
+    p_serve.add_argument(
+        "--num-ctx",
+        type=int,
+        default=None,
+        help="Auto-inject Ollama context window size (num_ctx) via native /api/chat bridge (e.g. 32768)",
+    )
+    p_serve.add_argument(
+        "--keep-alive",
+        default=None,
+        help="Optional Ollama keep_alive duration (e.g. 15m, 1h, 0) via native /api/chat bridge",
+    )
+    p_serve.add_argument(
+        "--max-tool-result-chars",
+        type=int,
+        default=None,
+        help="KV-safe head+tail truncation limit for oversized MCP tool results (0 to disable)",
+    )
+    p_serve.add_argument(
+        "--max-tools",
+        type=int,
+        default=None,
+        help="Dynamic BM25 top-K tool pruning limit for large MCP suites (0 to disable)",
+    )
+    p_serve.add_argument(
+        "--fallback",
+        action="append",
+        default=None,
+        help="Ordered fallback model(s) on 5xx/timeout/OOM (repeatable or comma-separated, e.g. ollama/qwen3:14b)",
+    )
+    p_serve.add_argument(
+        "--responses-db",
+        default=None,
+        help="Optional SQLite path for persistent stateful /v1/responses previous_response_id storage",
+    )
+    p_serve.add_argument(
+        "--backend-profile",
+        choices=["auto", "ollama", "llamacpp", "lmstudio", "vllm", "cloud", "generic"],
+        default=None,
+        help="Explicit default backend engine profile (default: auto)",
     )
     p_serve.add_argument(
         "--loop-guard",
@@ -303,6 +344,12 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Probe local Ollama/llama-server/LM Studio/vLLM ports and enable only running backends",
     )
+    p_init.add_argument(
+        "--preset",
+        choices=["claude-code", "codex"],
+        default=None,
+        help="Write a tailored agent preset config (claude-code or codex) with model role aliases and fallbacks",
+    )
     p_init.add_argument("--force", action="store_true", help="Overwrite existing config file")
 
     return parser
@@ -342,6 +389,26 @@ def _build_serve_config(args: argparse.Namespace) -> ProxyConfig:
         cfg.trace = True
     if args.api_key is not None:
         cfg.api_key = args.api_key
+    if args.num_ctx is not None:
+        cfg.num_ctx = max(0, args.num_ctx)
+    if args.keep_alive is not None:
+        cfg.keep_alive = args.keep_alive
+    if args.max_tool_result_chars is not None:
+        cfg.max_tool_result_chars = max(0, args.max_tool_result_chars)
+    if args.max_tools is not None:
+        cfg.max_tools = max(0, args.max_tools)
+    if args.fallback:
+        fbs: list[str] = []
+        for entry in args.fallback:
+            for part in str(entry).split(","):
+                if part.strip():
+                    fbs.append(part.strip())
+        if fbs:
+            cfg.fallback = fbs
+    if args.responses_db is not None:
+        cfg.responses_db_path = args.responses_db
+    if args.backend_profile is not None:
+        cfg.backend_profile = args.backend_profile
     if args.quiet:
         cfg.log_repairs = False
     return cfg
@@ -405,7 +472,11 @@ def main(argv: list[str] | None = None) -> None:
         if out_path.exists() and not args.force:
             console.print(f"[red]File already exists:[/red] {out_path} (pass --force to overwrite)")
             sys.exit(1)
-        if args.detect:
+        if args.preset:
+            content = generate_preset_config_toml(args.preset)
+            out_path.write_text(content, encoding="utf-8")
+            console.print(f"[green]Wrote '{args.preset}' preset config[/green] -> {out_path}")
+        elif args.detect:
             console.print(f"[bold]CallBrace Init v{__version__}[/bold] -> probing local backends...")
             probes = asyncio.run(_run_detect_backends(console))
             content = generate_detected_config_toml(probes)

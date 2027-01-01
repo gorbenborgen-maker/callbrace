@@ -47,8 +47,8 @@ class TestV246UnitFixes(unittest.TestCase):
         self.assertEqual(json.loads(cand), {"ok": "<think>literal</think>"})
 
     def test_deep_nested_json_no_recursion_error(self) -> None:
-        deep_arr = "[" * 2000 + "]" * 2000
-        deep_obj = '{"a":' * 1500 + "1" + "}" * 1500
+        deep_arr = "[" * 5000 + "]" * 5000
+        deep_obj = '{"a":' * 5000 + "1" + "}" * 5000
 
         obj, _ = repair_json_object(deep_arr)
         self.assertIsNone(obj)

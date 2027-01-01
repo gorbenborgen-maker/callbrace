@@ -430,6 +430,7 @@ callbrace bench --upstream http://127.0.0.1:11434 --models gemma3:12b --suite al
 | **Malformed JSON & Arguments** | Trailing commas, unescaped newlines/quotes, truncated braces, double-quoted enums, `null` optional args, `null` tool names, or truncated `finish_reason: "length"` calls | Deterministic JSON repair, enum unquoting, optional-`null` stripping, fail-closed `null` tool-name filtering, scalar coercion, and truncated-call detection |
 | **Streaming Drops & Index Overwrites** | Ollama emits parallel streaming `tool_calls` all with `index: 0`, or upstream closes before `[DONE]` | Re-indexes `delta.tool_calls[].index` sequentially (`0, 1, 2...`), guards premature EOF with clean `[DONE]`, and bridges/repairs tool streams |
 | **Schema Violations & Empty Replies** | Missing required params, typos in keys (`pageNumber` vs `page_number`), schema-echo responses, or empty completions | Fuzzy-matches unambiguous tool names, salvages final answers from `reasoning` when `content` is empty, and runs a 1-shot self-healing retry with exact `did you mean '...'?` validation errors |
+| **Tool-Call Policy Firewall & Security** | Destructive shell/SQL args, prompt injection inside tool outputs, path smuggling, SSRF/DNS rebinding, or secrets leaking into traces | Enforces `[policy]` (`--read-only`, `--deny-tools`, `--allow-tools`, `--block-dangerous-args`, `--wrap-tool-outputs`) across all `choices[]`, blocks `/v1/*` path smuggling, guards SSRF/CSRF, protects `/_callbrace/*` with `--admin-token`, and scrubs secrets in linear time |
 | **Ollama `num_ctx`, Thinking & Failover** | Ollama silently truncating context to 4K/8K on `/v1/chat/completions`; HTTP 400 `"does not support thinking"` on non-thinking models; cloud 400s on Ollama fields; Claude Code server tools & double-counted `cache_read_input_tokens`; GPU OOM / 5xx killing long sessions | Transparent Ollama `/api/chat` `num_ctx`/`keep_alive` bridge, unified thinking translator + automatic `no_thinking_models` fallback cache, Claude Code server-tool & billing-header stripping, KV-safe `tool_result` trimming + BM25 tool pruning, Gemma 4 `call:func{...}` parsing, XGrammar whitespace-loop SSE abort, and ordered `fallback = [...]` chains |
 
 ## What CallBrace Intentionally Does NOT Fix
@@ -446,7 +447,7 @@ CallBrace is a **protocol repair layer**, not a benchmark cheat. The remaining *
 See [`CHANGELOG.md`](https://github.com/gorbenborgen-maker/callbrace/blob/main/CHANGELOG.md) for the full release history.
 
 ```bash
-python -m unittest discover -s tests -v
+python -W error -m unittest discover -s tests -v
 ```
 
-All stdlib `unittest` regression tests run in a few seconds with zero network calls.
+All **334** stdlib `unittest` regression tests run in under 2 seconds with zero network calls and zero warnings.

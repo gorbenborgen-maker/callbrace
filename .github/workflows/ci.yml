@@ -26,6 +26,10 @@ jobs:
         run: pip install -e .
       - name: Verify package version consistency
         run: |
-          python -c "import re, pathlib, callbrace; v = re.search(r'^version\s*=\s*"([^"]+)"', pathlib.Path('pyproject.toml').read_text(encoding='utf-8'), re.M).group(1); assert callbrace.__version__ == v, f'{callbrace.__version__} != {v}'"
+          python - << 'EOF'
+          import pathlib, re, callbrace
+          v = re.search(r'^version\s*=\s*"([^"]+)"', pathlib.Path("pyproject.toml").read_text(encoding="utf-8"), re.M).group(1)
+          assert callbrace.__version__ == v, f"{callbrace.__version__} != {v}"
+          EOF
       - name: Run unittest regression suite
         run: python -W error -m unittest discover -s tests -v

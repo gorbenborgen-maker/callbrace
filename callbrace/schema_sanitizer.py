@@ -25,21 +25,96 @@ from typing import Any
 
 _MAX_GBNF_LENGTH_BOUND = 2000
 _MAX_REF_DEPTH = 6
+_MAX_SCHEMA_DEPTH = 32
+_MAX_SCHEMA_NODES = 2000
 _WS_RE = re.compile(r"\s+")
 _FIRST_SENTENCE_RE = re.compile(r"^(.+?[.!?])(?:\s|$)")
-# Patterns with quotes, lookarounds, or backreferences break llama.cpp GBNF converters (llama.cpp#35886)
-_UNSAFE_PATTERN_RE = re.compile(r'"|\(\?[=!<]|\\[1-9]')
+# Patterns with quotes, lookarounds, backreferences, inline flags, word boundaries, or huge quantifiers break llama.cpp GBNF converters
+_UNSAFE_PATTERN_RE = re.compile(r'"|\(\?[=!<aiLmsuxP]|\\[1-9bB]|\{[0-9]{4,}|\{[0-9]*,[0-9]{4,}\}')
+_PCRE_SHORTHAND_MAP = {
+    "d": "[0-9]",
+    "D": "[^0-9]",
+    "w": "[A-Za-z0-9_]",
+    "W": "[^A-Za-z0-9_]",
+    "s": r"[ \t\r\n]",
+    "S": r"[^ \t\r\n]",
+}
 
+
+def _translate_pcre_pattern(pat: str) -> tuple[str, bool]:
+    r"""Translate PCRE shorthand classes (\d, \w, \s, etc.) to POSIX/ECMA ranges for llama.cpp GBNF (llama.cpp#22314)."""
+    if "\\" not in pat:
+        return pat, False
+    out: list[str] = []
+    in_class = False
+    class_start_idx = -1
+    changed = False
+    i = 0
+    n = len(pat)
+    while i < n:
+        ch = pat[i]
+        if ch == "\\" and i + 1 < n:
+            nxt = pat[i + 1]
+            if nxt in _PCRE_SHORTHAND_MAP:
+                if in_class:
+                    # Reject invalid range endpoints like [a-\d] or [\d-z] inside [...]
+                    prev_is_range = bool(out) and out[-1] == "-" and i - 1 > class_start_idx + 1
+                    next_is_range = i + 2 < n and pat[i + 2] == "-" and i + 3 < n and pat[i + 3] != "]"
+                    if nxt in ("d", "w", "s") and (prev_is_range or next_is_range):
+                        return "", True
+                    if nxt == "d":
+                        out.append("0-9")
+                        changed = True
+                    elif nxt == "w":
+                        out.append("A-Za-z0-9_")
+                        changed = True
+                    elif nxt == "s":
+                        out.append(r" \t\r\n")
+                        changed = True
+                    else:
+                        out.append(ch)
+                        out.append(nxt)
+                else:
+                    out.append(_PCRE_SHORTHAND_MAP[nxt])
+                    changed = True
+                i += 2
+                continue
+            out.append(ch)
+            out.append(nxt)
+            i += 2
+            continue
+        if ch == "[" and not in_class:
+            in_class = True
+            class_start_idx = i
+        elif ch == "]" and in_class:
+            # A ']' immediately after '[' or '[^' is a literal character inside the class
+            if i == class_start_idx + 1 or (i == class_start_idx + 2 and pat[class_start_idx + 1] == "^"):
+                pass
+            else:
+                in_class = False
+                class_start_idx = -1
+        out.append(ch)
+        i += 1
+    return "".join(out), changed
 
 def _resolve_ref(ref: str, defs: dict[str, Any]) -> dict[str, Any] | None:
     if not isinstance(ref, str):
         return None
     for prefix in ("#/$defs/", "#/definitions/"):
         if ref.startswith(prefix):
-            key = ref[len(prefix) :]
-            target = defs.get(key)
-            if isinstance(target, dict):
-                return copy.deepcopy(target)
+            raw_path = ref[len(prefix) :]
+            if raw_path in defs and isinstance(defs[raw_path], dict):
+                return copy.deepcopy(defs[raw_path])
+            segments = [seg.replace("~1", "/").replace("~0", "~") for seg in raw_path.split("/")]
+            cur: Any = defs
+            for seg in segments:
+                if isinstance(cur, dict) and seg in cur:
+                    cur = cur[seg]
+                else:
+                    cur = None
+                    break
+            if isinstance(cur, dict):
+                return copy.deepcopy(cur)
     return None
 
 
@@ -71,12 +146,26 @@ def _compact_description(desc: str, max_chars: int) -> tuple[str, bool]:
     return flat, changed
 
 
-def _canonicalize_obj(obj: Any) -> Any:
+def _canonicalize_obj(obj: Any, _depth: int = 0, _seen: set[int] | None = None) -> Any:
     """Recursively sort dict keys deterministically for stable KV-cache prompt prefixes."""
-    if isinstance(obj, dict):
-        return {k: _canonicalize_obj(obj[k]) for k in sorted(obj.keys())}
-    if isinstance(obj, list):
-        return [_canonicalize_obj(item) for item in obj]
+    if _depth > 32:
+        return obj
+    if isinstance(obj, (dict, list)):
+        if _seen is None:
+            _seen = set()
+        oid = id(obj)
+        if oid in _seen:
+            return {} if isinstance(obj, dict) else []
+        _seen.add(oid)
+        try:
+            if isinstance(obj, dict):
+                return {
+                    k: _canonicalize_obj(obj[k], _depth + 1, _seen)
+                    for k in sorted(obj.keys(), key=lambda x: (str(type(x).__name__), str(x)))
+                }
+            return [_canonicalize_obj(item, _depth + 1, _seen) for item in obj]
+        finally:
+            _seen.discard(oid)
     return obj
 
 
@@ -103,7 +192,7 @@ def _merge_object_variants(
                     if isinstance(e1, list) and isinstance(e2, list):
                         combined = list(e1)
                         for val in e2:
-                            if val not in combined:
+                            if not any(type(val) is type(existing) and val == existing for existing in combined):
                                 combined.append(val)
                         merged_props[k]["enum"] = combined
         v_req = v.get("required")
@@ -112,7 +201,7 @@ def _merge_object_variants(
         else:
             req_sets.append(set())
 
-    common_req: set[str] = set(base_req) if isinstance(base_req, list) else set()
+    common_req: set[str] = {k for k in base_req if isinstance(k, str)} if isinstance(base_req, list) else set()
     if req_sets:
         common_req |= set.intersection(*req_sets)
     ordered_req = [k for k in merged_props.keys() if k in common_req]
@@ -129,9 +218,16 @@ def _sanitize_node(
     compact_descriptions: bool = False,
     depth: int = 0,
     ref_depth: int = 0,
+    node_budget: list[int] | None = None,
 ) -> Any:
     if not isinstance(node, dict):
         return node
+    if node_budget is None:
+        node_budget = [0]
+    node_budget[0] += 1
+    if depth >= _MAX_SCHEMA_DEPTH or node_budget[0] > _MAX_SCHEMA_NODES:
+        rules.append("schema_break_max_depth")
+        return {"type": "object", "additionalProperties": True}
 
     out = dict(node)
 
@@ -161,6 +257,7 @@ def _sanitize_node(
                     compact_descriptions=compact_descriptions,
                     depth=depth + 1,
                     ref_depth=ref_depth + 1,
+                    node_budget=node_budget,
                 )
 
     # 2. Strip metadata/unsupported keywords that crash grammar converters
@@ -169,10 +266,16 @@ def _sanitize_node(
             out.pop(bad_key, None)
             rules.append(f"schema_strip_{bad_key.lstrip('$')}")
 
-    # 2a. Convert `const` -> single-value `enum`
+    # 2a. Convert `const` -> single-value `enum` (intersect if `enum` already present)
     if "const" in out:
         const_val = out.pop("const")
-        out.setdefault("enum", [const_val])
+        if isinstance(out.get("enum"), list):
+            if any(type(ev) is type(const_val) and ev == const_val for ev in out["enum"]):
+                out["enum"] = [const_val]
+            else:
+                out["enum"] = [const_val]
+        else:
+            out["enum"] = [const_val]
         if "type" not in out:
             if isinstance(const_val, bool):
                 out["type"] = "boolean"
@@ -182,6 +285,10 @@ def _sanitize_node(
                 out["type"] = "number"
             elif isinstance(const_val, str):
                 out["type"] = "string"
+            elif isinstance(const_val, list):
+                out["type"] = "array"
+            elif isinstance(const_val, dict):
+                out["type"] = "object"
             elif const_val is None:
                 out["type"] = "null"
         rules.append("schema_const_to_enum")
@@ -193,11 +300,21 @@ def _sanitize_node(
             out.pop(bound_key, None)
             rules.append("schema_strip_large_max_length")
 
-    # 2c. Strip unsafe regex `pattern` clauses that trigger GBNF quote swallowing (llama.cpp#35886)
+    # 2c. Translate PCRE shorthands (\d/\w/\s) or strip unsafe regex `pattern` clauses (llama.cpp#22314, #35886)
     pat_val = out.get("pattern")
-    if isinstance(pat_val, str) and (_UNSAFE_PATTERN_RE.search(pat_val) or len(pat_val) > 128):
-        out.pop("pattern", None)
-        rules.append("schema_strip_unsafe_pattern")
+    if isinstance(pat_val, str):
+        if _UNSAFE_PATTERN_RE.search(pat_val) or len(pat_val) > 128:
+            out.pop("pattern", None)
+            rules.append("schema_strip_unsafe_pattern")
+        else:
+            translated_pat, did_translate = _translate_pcre_pattern(pat_val)
+            if did_translate:
+                if translated_pat and len(translated_pat) <= 128:
+                    out["pattern"] = translated_pat
+                    rules.append("schema_translate_pcre_pattern")
+                else:
+                    out.pop("pattern", None)
+                    rules.append("schema_strip_unsafe_pattern")
 
     # 2d. Convert `patternProperties` -> `additionalProperties` (llama.cpp#35506/#35507)
     if "patternProperties" in out:
@@ -213,6 +330,8 @@ def _sanitize_node(
                         seen_refs,
                         compact_descriptions=compact_descriptions,
                         depth=depth + 1,
+                        ref_depth=ref_depth,
+                        node_budget=node_budget,
                     )
                 else:
                     out["additionalProperties"] = True
@@ -235,15 +354,41 @@ def _sanitize_node(
                 seen_refs,
                 compact_descriptions=compact_descriptions,
                 depth=depth + 1,
+                ref_depth=ref_depth,
+                node_budget=node_budget,
             )
             if isinstance(clean_sub.get("properties"), dict):
-                merged_props.update(clean_sub["properties"])
+                for pk, pv in clean_sub["properties"].items():
+                    if pk in merged_props and isinstance(merged_props[pk], dict) and isinstance(pv, dict):
+                        merged_p = dict(merged_props[pk])
+                        if isinstance(merged_p.get("enum"), list) and isinstance(pv.get("enum"), list):
+                            inter = [
+                                ev for ev in merged_p["enum"]
+                                if any(type(ev) is type(o) and ev == o for o in pv["enum"])
+                            ]
+                            merged_p.update(pv)
+                            if inter:
+                                merged_p["enum"] = inter
+                        else:
+                            merged_p.update(pv)
+                        merged_props[pk] = merged_p
+                    else:
+                        merged_props[pk] = pv
             if isinstance(clean_sub.get("required"), list):
                 for rk in clean_sub["required"]:
                     if rk not in merged_req:
                         merged_req.append(rk)
             for k, v in clean_sub.items():
-                if k not in ("properties", "required"):
+                if k in ("properties", "required"):
+                    continue
+                if k == "enum" and isinstance(out.get("enum"), list) and isinstance(v, list):
+                    inter = [
+                        ev for ev in out["enum"]
+                        if any(type(ev) is type(o) and ev == o for o in v)
+                    ]
+                    if inter:
+                        out["enum"] = inter
+                else:
                     out.setdefault(k, v)
         if merged_props:
             out["properties"] = merged_props
@@ -264,7 +409,7 @@ def _sanitize_node(
             non_null = [
                 v
                 for v in variants
-                if not (isinstance(v, dict) and v.get("type") == "null")
+                if not (isinstance(v, dict) and (v.get("type") == "null" or ("const" in v and v["const"] is None)))
             ]
             if len(non_null) == 1 and isinstance(non_null[0], dict):
                 chosen = _sanitize_node(
@@ -274,7 +419,8 @@ def _sanitize_node(
                     seen_refs,
                     compact_descriptions=compact_descriptions,
                     depth=depth + 1,
-                    ref_depth=ref_depth + 1,
+                    ref_depth=ref_depth,
+                    node_budget=node_budget,
                 )
                 out.pop(union_key, None)
                 for k, v in chosen.items():
@@ -289,6 +435,8 @@ def _sanitize_node(
                         seen_refs,
                         compact_descriptions=compact_descriptions,
                         depth=depth + 1,
+                        ref_depth=ref_depth,
+                        node_budget=node_budget,
                     )
                     for v in non_null
                     if isinstance(v, dict)
@@ -298,19 +446,23 @@ def _sanitize_node(
                     v.get("type") == "object" or isinstance(v.get("properties"), dict)
                     for v in sanitized_variants
                 )
-                if has_sibling_props and union_key == "oneOf":
-                    # llama.cpp#33897: oneOf alongside properties drops all tool arguments
+                if has_sibling_props and all_objects and union_key in ("oneOf", "anyOf"):
+                    # llama.cpp#33897: oneOf/anyOf alongside properties drops all tool arguments
                     m_props, m_req = _merge_object_variants(
                         sanitized_variants,
                         out.get("properties"),
                         out.get("required"),
                     )
-                    out.pop("oneOf", None)
+                    out.pop(union_key, None)
                     out["type"] = "object"
                     out["properties"] = m_props
                     if m_req:
                         out["required"] = m_req
-                    rules.append("schema_merge_oneof_with_properties")
+                    rules.append(
+                        "schema_merge_oneof_with_properties"
+                        if union_key == "oneOf"
+                        else "schema_merge_anyof_with_properties"
+                    )
                 elif all_objects and union_key == "oneOf":
                     # ollama#13967: multi-variant oneOf object unions trigger 400
                     m_props, m_req = _merge_object_variants(
@@ -327,12 +479,40 @@ def _sanitize_node(
                 else:
                     out[union_key] = sanitized_variants
 
-    # 5. Flatten list-valued `"type": ["string", "null"]`
+    # 5. Flatten & deduplicate list-valued `"type": ["string", "null"]` (llama.cpp#35874)
     node_type = out.get("type")
     if isinstance(node_type, list):
-        non_null_types = [t for t in node_type if t != "null"]
+        dedup_types = list(dict.fromkeys(t for t in node_type if isinstance(t, str)))
+        non_null_types = [t for t in dedup_types if t != "null"]
         out["type"] = non_null_types[0] if non_null_types else "string"
         rules.append("schema_flatten_type_list")
+
+    # 5b. Sanitize non-string enum values when type is "string" or dedup enum (ollama#10164)
+    if isinstance(out.get("enum"), list) and out["enum"]:
+        raw_enum = out["enum"]
+        cleaned_enum: list[Any] = []
+        changed_enum = False
+        for ev in raw_enum:
+            if out.get("type") == "string" and not isinstance(ev, str):
+                if ev is None:
+                    changed_enum = True
+                    continue
+                ev = ("true" if ev else "false") if isinstance(ev, bool) else str(ev)
+                changed_enum = True
+            if ev not in cleaned_enum or not any(type(x) is type(ev) and x == ev for x in cleaned_enum):
+                cleaned_enum.append(ev)
+            else:
+                changed_enum = True
+        if changed_enum:
+            if cleaned_enum:
+                out["enum"] = cleaned_enum
+            else:
+                out.pop("enum", None)
+            rules.append("schema_sanitize_enum")
+
+    if isinstance(out.get("$ref"), str):
+        ref_val = out.pop("$ref")
+        rules.append("schema_strip_external_ref" if not ref_val.startswith("#") else "schema_strip_unresolved_ref")
 
     # 6. Infer missing `"type"` on leaf or structural schemas
     if "type" not in out and "anyOf" not in out and "oneOf" not in out and "enum" not in out:
@@ -360,6 +540,9 @@ def _sanitize_node(
             and out.get("additionalProperties") is not False
         ):
             out.pop("properties", None)
+            if isinstance(out.get("required"), list) and out["required"]:
+                out.pop("required", None)
+                rules.append("schema_prune_unknown_required")
             out.setdefault("additionalProperties", True)
             rules.append("schema_open_empty_object_properties")
         else:
@@ -371,10 +554,40 @@ def _sanitize_node(
                     seen_refs,
                     compact_descriptions=compact_descriptions,
                     depth=depth + 1,
-                    ref_depth=ref_depth + 1,
+                    ref_depth=ref_depth,
+                    node_budget=node_budget,
                 )
                 for k, v in out["properties"].items()
             }
+
+    if isinstance(out.get("additionalProperties"), dict):
+        out["additionalProperties"] = _sanitize_node(
+            out["additionalProperties"],
+            defs,
+            rules,
+            seen_refs,
+            compact_descriptions=compact_descriptions,
+            depth=depth + 1,
+            ref_depth=ref_depth,
+            node_budget=node_budget,
+        )
+
+    if isinstance(out.get("prefixItems"), list):
+        out["prefixItems"] = [
+            _sanitize_node(
+                item,
+                defs,
+                rules,
+                seen_refs,
+                compact_descriptions=compact_descriptions,
+                depth=depth + 1,
+                ref_depth=ref_depth,
+                node_budget=node_budget,
+            )
+            if isinstance(item, dict)
+            else item
+            for item in out["prefixItems"]
+        ]
 
     if isinstance(out.get("items"), dict):
         out["items"] = _sanitize_node(
@@ -384,14 +597,32 @@ def _sanitize_node(
             seen_refs,
             compact_descriptions=compact_descriptions,
             depth=depth + 1,
+            ref_depth=ref_depth,
+            node_budget=node_budget,
         )
-    elif out.get("type") == "array" and "items" not in out:
+    elif isinstance(out.get("items"), list):
+        out["items"] = [
+            _sanitize_node(
+                item,
+                defs,
+                rules,
+                seen_refs,
+                compact_descriptions=compact_descriptions,
+                depth=depth + 1,
+                ref_depth=ref_depth,
+                node_budget=node_budget,
+            )
+            if isinstance(item, dict)
+            else item
+            for item in out["items"]
+        ]
+    elif out.get("type") == "array" and "items" not in out and "prefixItems" not in out:
         out["items"] = {"type": "string"}
         rules.append("schema_add_missing_array_items")
 
     # 8. Filter `required` to keys that actually exist in `properties`
     if isinstance(out.get("required"), list) and isinstance(out.get("properties"), dict):
-        valid_req = [k for k in out["required"] if k in out["properties"]]
+        valid_req = [k for k in out["required"] if isinstance(k, str) and k in out["properties"]]
         if len(valid_req) != len(out["required"]):
             out["required"] = valid_req
             rules.append("schema_prune_unknown_required")

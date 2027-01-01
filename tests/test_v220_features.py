@@ -24,7 +24,7 @@ from callbrace.responses_adapter import (
     responses_to_sse_chunks,
 )
 from callbrace.schema_sanitizer import sanitize_tools
-from callbrace.sse import StreamToolCallReindexer, guard_sse_line_stream
+from callbrace.sse import StreamToolCallReindexer
 
 
 class TestV220UnitRepairs(unittest.TestCase):
@@ -297,7 +297,7 @@ class TestV220ProxyIntegration(unittest.IsolatedAsyncioTestCase):
         cfg = ProxyConfig(upstream_url="http://mock-upstream", unstream_tools=False)
         app = create_app(config=cfg, transport=httpx.MockTransport(handler))
         async with app.router.lifespan_context(app):
-            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1") as client:
                 r = await client.post(
                     "/v1/chat/completions",
                     json={"model": "m", "stream": True, "messages": [{"role": "user", "content": "hi"}]},
@@ -353,7 +353,7 @@ class TestV220ProxyIntegration(unittest.IsolatedAsyncioTestCase):
         tools = [{"type": "function", "function": {"name": "read_file", "parameters": {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}}}]
         app = create_app(config=ProxyConfig(upstream_url="http://mock-upstream"), transport=httpx.MockTransport(handler))
         async with app.router.lifespan_context(app):
-            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1") as client:
                 # Turn 1 with forced tool_choice -> parallel_tool_calls forced False
                 r1 = await client.post(
                     "/v1/chat/completions",
@@ -420,7 +420,7 @@ class TestV220ProxyIntegration(unittest.IsolatedAsyncioTestCase):
 
         app = create_app(config=ProxyConfig(upstream_url="http://mock-upstream", loop_guard_max=3), transport=httpx.MockTransport(handler))
         async with app.router.lifespan_context(app):
-            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1") as client:
                 # 1st req -> cold
                 r1 = await client.post("/v1/chat/completions", json={"model": "qwen3:8b", "messages": [{"role": "system", "content": "sys"}, {"role": "user", "content": "hi"}], "tools": tools_v1})
                 self.assertEqual(r1.headers.get("x-callbrace-prefix-cache"), "cold")
@@ -488,7 +488,7 @@ class TestV220ProxyIntegration(unittest.IsolatedAsyncioTestCase):
             ],
         }
         async with app.router.lifespan_context(app):
-            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1") as client:
                 r = await client.post("/v1/responses", json=req_body)
                 self.assertEqual(r.status_code, 200)
                 data = r.json()
@@ -552,7 +552,7 @@ class TestV220ProxyIntegration(unittest.IsolatedAsyncioTestCase):
             ],
         }
         async with app.router.lifespan_context(app):
-            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1") as client:
                 r = await client.post("/v1/messages", json=req_body)
                 self.assertEqual(r.status_code, 200)
                 self.assertIn("anthropic_rerole_embedded_system", r.headers.get("x-callbrace-rules", ""))
@@ -930,7 +930,7 @@ class TestV220ChiefAIOfficerAuditFixes(unittest.IsolatedAsyncioTestCase):
             return httpx.Response(500, json={"error": "upstream boom"})
 
         app = create_app(ProxyConfig(upstream_url="http://mock.local"), transport=httpx.MockTransport(handler))
-        async with app.router.lifespan_context(app), httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://callbrace") as client:
+        async with app.router.lifespan_context(app), httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://testserver") as client:
             r_ct = await client.post(
                 "/v1/messages/count_tokens",
                 headers={"Authorization": "Bearer sk-ant-test"},

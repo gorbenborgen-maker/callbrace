@@ -144,7 +144,7 @@ class TestV200ProxyMultiBackendAndInspector(unittest.IsolatedAsyncioTestCase):
 
         async with app.router.lifespan_context(app):
             async with httpx.AsyncClient(
-                transport=httpx.ASGITransport(app=app), base_url="http://test"
+                transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1"
             ) as client:
                 # 1. Aggregated /v1/models skips offline backend gracefully
                 m_resp = await client.get("/v1/models")
@@ -348,7 +348,7 @@ class TestV200Rc2Regressions(unittest.TestCase):
             app = create_app(ProxyConfig())
             async with app.router.lifespan_context(app):
                 transport = httpx.ASGITransport(app=app)
-                async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+                async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1") as client:
                     resp = await client.get("/favicon.ico")
                     return resp.status_code
 
@@ -360,9 +360,9 @@ class TestV200CheckConfig(unittest.TestCase):
         from callbrace.cli import build_parser
 
         parser = build_parser()
-        args = parser.parse_args(["check", "--config", "callbrace.example.toml"])
+        args = parser.parse_args(["check", "--config", str(Path(__file__).resolve().parent.parent / "callbrace.example.toml")])
         self.assertEqual(args.command, "check")
-        self.assertEqual(args.config, "callbrace.example.toml")
+        self.assertEqual(args.config, str(Path(__file__).resolve().parent.parent / "callbrace.example.toml"))
 
     def test_run_check_config_probes_online_and_offline_backends(self) -> None:
         import asyncio
@@ -384,7 +384,7 @@ class TestV200CheckConfig(unittest.TestCase):
             "llamacpp": httpx.MockTransport(_fail_handler),
             "lmstudio": httpx.MockTransport(_fail_handler),
         }
-        code = asyncio.run(_run_check_config("callbrace.example.toml", console=console, transports=transports))
+        code = asyncio.run(_run_check_config(str(Path(__file__).resolve().parent.parent / "callbrace.example.toml"), console=console, transports=transports))
         out = buf.getvalue()
         self.assertEqual(code, 0)
         self.assertIn("ONLINE", out)

@@ -1,1 +1,1 @@
-"""Built-in 30-case agentic & MCP tool-calling benchmark suite."""
+"""Built-in 42-case agentic & MCP tool-calling benchmark suite."""

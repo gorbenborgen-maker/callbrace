@@ -8,6 +8,9 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
+import io
 import json
 import os
 import tempfile
@@ -182,7 +185,7 @@ class TestV210ProxyIntegration(unittest.IsolatedAsyncioTestCase):
         )
         async with app.router.lifespan_context(app):
             async with httpx.AsyncClient(
-                transport=httpx.ASGITransport(app=app), base_url="http://test.local"
+                transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1"
             ) as client:
                 resp = await client.post(
                     "/v1/chat/completions",
@@ -239,7 +242,7 @@ class TestV210ProxyIntegration(unittest.IsolatedAsyncioTestCase):
             )
             async with app.router.lifespan_context(app):
                 async with httpx.AsyncClient(
-                    transport=httpx.ASGITransport(app=app), base_url="http://test.local"
+                    transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1"
                 ) as client:
                     resp = await client.post(
                         "/v1/chat/completions",
@@ -318,7 +321,7 @@ class TestV210ProxyIntegration(unittest.IsolatedAsyncioTestCase):
         ]
         async with app.router.lifespan_context(app):
             async with httpx.AsyncClient(
-                transport=httpx.ASGITransport(app=app), base_url="http://test.local"
+                transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1"
             ) as client:
                 # 1. Plain prose streams live
                 r1 = await client.post(
@@ -352,14 +355,14 @@ class TestV210ProxyIntegration(unittest.IsolatedAsyncioTestCase):
             app = create_app(cfg)
             async with app.router.lifespan_context(app):
                 async with httpx.AsyncClient(
-                    transport=httpx.ASGITransport(app=app), base_url="http://test.local"
+                    transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1"
                 ) as client:
                     routes1 = (await client.get("/_callbrace/routes")).json()
                     self.assertIn("ollama", routes1["backends"])
                     self.assertNotIn("vllm", routes1["backends"])
 
                     # Update file with a new backend and newer mtime
-                    time.sleep(0.05)
+                    # os.utime below guarantees strictly newer mtime
                     cfg_file.write_text(
                         '[server]\nupstream = "http://127.0.0.1:11434"\n'
                         '[backends.ollama]\nurl = "http://127.0.0.1:11434"\n'
@@ -373,7 +376,8 @@ class TestV210ProxyIntegration(unittest.IsolatedAsyncioTestCase):
                     # Verify broken TOML does not crash hot-reload
                     cfg_file.write_text("[server\nbroken = !!!", encoding="utf-8")
                     os.utime(cfg_file, (time.time() + 4, time.time() + 4))
-                    routes3 = (await client.get("/_callbrace/routes")).json()
+                    with self.assertLogs("callbrace", level="WARNING"):
+                        routes3 = (await client.get("/_callbrace/routes")).json()
                     self.assertIn("vllm", routes3["backends"])
 
                     # Verify Inspector UI includes Export buttons
@@ -388,14 +392,15 @@ class TestV210ProxyIntegration(unittest.IsolatedAsyncioTestCase):
         async def fail_mock(request: httpx.Request) -> httpx.Response:
             raise httpx.ConnectError("refused")
 
-        probes = await _run_detect_backends(
-            transports={
-                "ollama": httpx.MockTransport(ok_mock),
-                "llamacpp": httpx.MockTransport(fail_mock),
-                "lmstudio": httpx.MockTransport(fail_mock),
-                "vllm": httpx.MockTransport(fail_mock),
-            }
-        )
+        with contextlib.redirect_stdout(io.StringIO()):
+            probes = await _run_detect_backends(
+                transports={
+                    "ollama": httpx.MockTransport(ok_mock),
+                    "llamacpp": httpx.MockTransport(fail_mock),
+                    "lmstudio": httpx.MockTransport(fail_mock),
+                    "vllm": httpx.MockTransport(fail_mock),
+                }
+            )
         by_name = {p["name"]: p for p in probes}
         self.assertTrue(by_name["ollama"]["online"])
         self.assertFalse(by_name["llamacpp"]["online"])

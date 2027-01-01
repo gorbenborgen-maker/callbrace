@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import json
 import math
 import re
 from collections import Counter
@@ -24,11 +25,45 @@ def _tokenize(text: str) -> list[str]:
 
 
 def _truncate_str_deterministic(content: str, max_chars: int) -> str:
-    """Deterministically trim a string to `<= max_chars` using a 70% head / 30% tail split."""
+    """Deterministically trim a string to `<= max_chars` using a 70% head / 30% tail split.
+
+    When the original content is valid JSON, wraps the preview in a valid JSON envelope
+    if it fits within `max_chars` so strict JSON parsers don't choke on broken JSON.
+    """
+    if max_chars <= 0:
+        return ""
     if len(content) <= max_chars:
         return content
     if max_chars <= 12:
         return content[:max_chars]
+
+    stripped = content.lstrip()
+    if stripped.startswith(("{", "[")) and max_chars >= 96 and len(content) <= 524288:
+        try:
+            json.loads(content)
+            is_json = True
+        except (json.JSONDecodeError, ValueError, TypeError, RecursionError):
+            is_json = False
+        if is_json:
+            shell = json.dumps(
+                {"_truncated": True, "original_chars": len(content), "preview": ""},
+                ensure_ascii=False,
+            )
+            avail = max_chars - len(shell)
+            if avail >= 24:
+                raw_preview = content[: avail // 2] + "..." + content[-(avail // 4) :]
+                env = json.dumps(
+                    {"_truncated": True, "original_chars": len(content), "preview": raw_preview},
+                    ensure_ascii=False,
+                )
+                while len(env) > max_chars and len(raw_preview) > 8:
+                    raw_preview = raw_preview[: max(8, len(raw_preview) - max(8, len(env) - max_chars))]
+                    env = json.dumps(
+                        {"_truncated": True, "original_chars": len(content), "preview": raw_preview},
+                        ensure_ascii=False,
+                    )
+                if len(env) <= max_chars:
+                    return env
 
     # Try full informative marker first; fall back to compact marker for tight budgets
     for fmt in ("\n... [CallBrace truncated {n} chars] ...\n", "...[+{n}]..."):
@@ -64,7 +99,7 @@ def truncate_tool_results(
     """Deterministically truncate oversized `role: "tool"` messages (str or text block lists)
     using a 70% head / 30% tail split without mutating the caller's list or dicts in place.
     """
-    if not max_chars or max_chars <= 0 or not isinstance(messages, list):
+    if isinstance(max_chars, bool) or not isinstance(max_chars, int) or max_chars <= 0 or not isinstance(messages, list):
         return messages, []
 
     rules: list[str] = []
@@ -85,19 +120,34 @@ def truncate_tool_results(
         elif isinstance(content, list):
             new_blocks: list[Any] = []
             block_changed = False
+            remaining = max_chars
+            dropped_text_blocks = 0
             for part in content:
                 if (
                     isinstance(part, dict)
                     and part.get("type") == "text"
                     and isinstance(part.get("text"), str)
-                    and len(part["text"]) > max_chars
                 ):
-                    new_part = dict(part)
-                    new_part["text"] = _truncate_str_deterministic(part["text"], max_chars)
-                    new_blocks.append(new_part)
-                    block_changed = True
+                    txt = part["text"]
+                    if remaining <= 0:
+                        block_changed = True
+                        dropped_text_blocks += 1
+                        continue
+                    if len(txt) > remaining:
+                        new_part = dict(part)
+                        new_part["text"] = _truncate_str_deterministic(txt, remaining)
+                        new_blocks.append(new_part)
+                        remaining = 0
+                        block_changed = True
+                    else:
+                        new_blocks.append(part)
+                        remaining -= len(txt)
                 else:
                     new_blocks.append(part)
+            if dropped_text_blocks > 0 and max_chars >= 64:
+                marker = f"[CallBrace truncated {dropped_text_blocks} additional text block(s)]"
+                if len(marker) <= remaining:
+                    new_blocks.append({"type": "text", "text": marker})
             if block_changed:
                 new_msg = dict(msg)
                 new_msg["content"] = new_blocks
@@ -135,7 +185,9 @@ def _extract_query_text(messages: list[dict[str, Any]]) -> str:
     return " ".join(reversed(user_texts))
 
 
-def _extract_tool_doc_tokens(tool: dict[str, Any]) -> list[str]:
+def _extract_tool_doc_tokens(tool: Any) -> list[str]:
+    if not isinstance(tool, dict):
+        return []
     fn = tool.get("function") if isinstance(tool.get("function"), dict) else {}
     name = str(fn.get("name") or "")
     desc = str(fn.get("description") or "")
@@ -160,7 +212,8 @@ def _forced_and_history_tool_names(
     for msg in messages:
         if not isinstance(msg, dict) or msg.get("role") != "assistant":
             continue
-        for tc in msg.get("tool_calls") or []:
+        raw_tcs = msg.get("tool_calls")
+        for tc in (raw_tcs if isinstance(raw_tcs, list) else []):
             if isinstance(tc, dict):
                 fn = tc.get("function")
                 if isinstance(fn, dict) and isinstance(fn.get("name"), str):
@@ -182,10 +235,11 @@ def prune_tools_by_relevance(
       2 = remaining tools ranked by BM25 score
     Preserves original relative order of selected tools for KV-cache stability.
     """
-    if not max_tools or max_tools <= 0 or not isinstance(tools, list) or len(tools) <= max_tools:
+    if isinstance(max_tools, bool) or not isinstance(max_tools, int) or max_tools <= 0 or not isinstance(tools, list) or len(tools) <= max_tools:
         return tools, []
 
-    query_tokens = _tokenize(_extract_query_text(messages))
+    query_text = _extract_query_text(messages)[:32768]
+    query_tf = Counter(_tokenize(query_text))
     forced, history = _forced_and_history_tool_names(messages, tool_choice)
 
     docs = [_extract_tool_doc_tokens(t) for t in tools]
@@ -202,7 +256,7 @@ def prune_tools_by_relevance(
     scored: list[tuple[int, int, float]] = []
 
     for idx, (tool, d_tokens) in enumerate(zip(tools, docs)):
-        fn = tool.get("function") if isinstance(tool.get("function"), dict) else {}
+        fn = tool.get("function") if isinstance(tool, dict) and isinstance(tool.get("function"), dict) else {}
         t_name = str(fn.get("name") or "")
         if t_name in forced:
             tier = 0
@@ -213,13 +267,13 @@ def prune_tools_by_relevance(
         tf = Counter(d_tokens)
         dl = len(d_tokens)
         score = 0.0
-        for q in query_tokens:
+        for q, q_weight in query_tf.items():
             if q not in tf:
                 continue
             idf = math.log(1.0 + (n_docs - df[q] + 0.5) / (df[q] + 0.5))
             freq = tf[q]
             denom = freq + k1 * (1.0 - b + b * (dl / max(1.0, avgdl)))
-            score += idf * (freq * (k1 + 1.0)) / max(1e-9, denom)
+            score += q_weight * idf * (freq * (k1 + 1.0)) / max(1e-9, denom)
         scored.append((idx, tier, score))
 
     ranked = sorted(scored, key=lambda item: (item[1], -item[2], item[0]))

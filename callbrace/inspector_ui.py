@@ -2,18 +2,21 @@
 
 from __future__ import annotations
 
+import html
+
 from . import __version__
 
 
-def render_inspector_html() -> str:
+def render_inspector_html(*, nonce: str = "") -> str:
     """Return the standalone dark-theme HTML/CSS/JS live inspector page."""
+    nonce_attr = f' nonce="{html.escape(nonce, quote=True)}"' if nonce else ""
     return f"""<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>CallBrace v{__version__} — Live Inspector</title>
-  <style>
+  <style{nonce_attr}>
     :root {{
       --bg: #0d1117;
       --panel: #161b22;
@@ -240,6 +243,8 @@ def render_inspector_html() -> str:
       max-height: 280px;
       overflow-y: auto;
     }}
+    .muted {{ color: var(--muted); }}
+    .btn-group {{ display: flex; gap: 6px; }}
     .empty {{
       text-align: center;
       color: var(--muted);
@@ -259,6 +264,7 @@ def render_inspector_html() -> str:
     <div class="controls">
       <input type="text" id="modelFilter" placeholder="Filter model..." />
       <label><input type="checkbox" id="repairedOnly" /> Repaired only</label>
+      <button id="tokenBtn" title="Set or update CallBrace admin token">Set Token</button>
       <button id="pauseBtn">Pause</button>
       <button id="clearBtn">Clear</button>
     </div>
@@ -276,6 +282,9 @@ def render_inspector_html() -> str:
       <div class="kpi"><div class="kpi-label">Backends</div><div class="kpi-val" id="kBackends">1</div></div>
     </div>
 
+    <div class="section-title">Ollama VRAM &amp; Context Monitor (/api/ps)</div>
+    <div class="rules-bar" id="vramBar"><span class="rule-chip">Checking Ollama VRAM...</span></div>
+
     <div class="section-title">Repair Rules Fired</div>
     <div class="rules-bar" id="rulesBar"><span class="rule-chip">No rules fired yet</span></div>
 
@@ -285,26 +294,61 @@ def render_inspector_html() -> str:
     </div>
   </main>
 
-  <script>
+  <script{nonce_attr}>
     let paused = false;
     const openIds = new Set();
 
     function esc(s) {{
-      return String(s || "").replace(/[&<>"']/g, c => ({{"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}})[c]);
+      return String(s ?? "").replace(/[&<>"']/g, c => ({{"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}})[c]);
     }}
+
+    let memToken = "";
+
+    function getStoredToken() {{
+      try {{
+        return sessionStorage.getItem("callbrace_token") || memToken;
+      }} catch (_e) {{
+        return memToken;
+      }}
+    }}
+
+    function setStoredToken(tok) {{
+      memToken = tok || "";
+      try {{
+        if (tok) sessionStorage.setItem("callbrace_token", tok);
+        else sessionStorage.removeItem("callbrace_token");
+      }} catch (_e) {{
+        // Private browsing or blocked storage: fall back to in-memory token.
+      }}
+    }}
+
+    function getAuthHeaders() {{
+      const tok = getStoredToken();
+      return tok ? {{ "Authorization": "Bearer " + tok }} : {{}};
+    }}
+
+    let refreshInFlight = false;
+    let refreshSeq = 0;
 
     async function exportTrace(id, mode, btnEl) {{
       try {{
-        const res = await fetch(`/_callbrace/traces/${{encodeURIComponent(id)}}/export`);
-        if (!res.ok) return;
+        const res = await fetch(`/_callbrace/traces/${{encodeURIComponent(id)}}/export`, {{ headers: getAuthHeaders() }});
+        if (!res.ok) {{
+          if (btnEl) {{
+            btnEl.dataset.label = btnEl.dataset.label || btnEl.textContent;
+            btnEl.textContent = `Err ${{res.status}}`;
+            setTimeout(() => {{ btnEl.textContent = btnEl.dataset.label; }}, 1500);
+          }}
+          return;
+        }}
         const data = await res.json();
         const text = JSON.stringify(data, null, 2);
         if (mode === "copy") {{
           await navigator.clipboard.writeText(text);
           if (btnEl) {{
-            const prev = btnEl.textContent;
+            btnEl.dataset.label = btnEl.dataset.label || btnEl.textContent;
             btnEl.textContent = "Copied!";
-            setTimeout(() => {{ btnEl.textContent = prev; }}, 1500);
+            setTimeout(() => {{ btnEl.textContent = btnEl.dataset.label; }}, 1500);
           }}
         }} else {{
           const blob = new Blob([text], {{ type: "application/json" }});
@@ -315,15 +359,23 @@ def render_inspector_html() -> str:
           document.body.appendChild(a);
           a.click();
           a.remove();
-          URL.revokeObjectURL(url);
+          setTimeout(() => URL.revokeObjectURL(url), 1000);
         }}
       }} catch (e) {{
         console.error("Export failed", e);
+        if (btnEl) {{
+          btnEl.dataset.label = btnEl.dataset.label || btnEl.textContent;
+          btnEl.textContent = mode === "copy" ? "Copy failed" : "Export failed";
+          setTimeout(() => {{ btnEl.textContent = btnEl.dataset.label; }}, 1500);
+        }}
       }}
     }}
 
-    async function refresh() {{
-      if (paused) return;
+    async function refresh(force = false) {{
+      if ((paused || document.hidden) && !force) return;
+      if (refreshInFlight && !force) return;
+      const mySeq = ++refreshSeq;
+      refreshInFlight = true;
       try {{
         const model = document.getElementById("modelFilter").value.trim();
         const repairedOnly = document.getElementById("repairedOnly").checked;
@@ -331,26 +383,69 @@ def render_inspector_html() -> str:
         if (model) qs.set("model", model);
         if (repairedOnly) qs.set("repaired_only", "true");
 
-        const [statsRes, tracesRes, routesRes] = await Promise.all([
-          fetch("/_callbrace/stats"),
-          fetch("/_callbrace/traces?" + qs.toString()),
-          fetch("/_callbrace/routes"),
+        const authHeaders = getAuthHeaders();
+        const authOpts = Object.keys(authHeaders).length ? {{ headers: authHeaders }} : {{}};
+        const [statsRes, tracesRes, routesRes, vramRes] = await Promise.all([
+          fetch("/_callbrace/stats", authOpts),
+          fetch("/_callbrace/traces?" + qs.toString(), authOpts),
+          fetch("/_callbrace/routes", authOpts),
+          fetch("/_callbrace/vram", authOpts).catch(() => null),
         ]);
+        if (mySeq !== refreshSeq) return;
+        if (statsRes.status === 401 || tracesRes.status === 401 || routesRes.status === 401 || (vramRes && vramRes.status === 401)) {{
+          document.getElementById("statusBadge").textContent = "AUTH REQUIRED";
+          document.getElementById("tokenBtn").style.borderColor = "var(--yellow)";
+          return;
+        }}
+        if (!statsRes.ok || !tracesRes.ok || !routesRes.ok) {{
+          document.getElementById("statusBadge").textContent = "ERROR";
+          return;
+        }}
+        document.getElementById("statusBadge").textContent = paused ? "PAUSED" : "LIVE";
+        document.getElementById("tokenBtn").style.borderColor = "";
         const stats = await statsRes.json();
         const traces = await tracesRes.json();
         const routes = await routesRes.json();
+        const vram = vramRes && vramRes.ok ? await vramRes.json() : null;
+        if (mySeq !== refreshSeq) return;
 
         document.getElementById("kTotal").textContent = stats.total_requests ?? 0;
         document.getElementById("kRepaired").textContent = stats.repaired_requests ?? 0;
         document.getElementById("kClean").textContent = stats.clean_passes ?? 0;
         document.getElementById("kRetries").textContent = stats.retry_recoveries ?? 0;
         document.getElementById("kErrors").textContent = stats.upstream_errors ?? 0;
-        const tps = Number(stats.last_tps ?? stats.avg_tps ?? 0).toFixed(1);
+        const rawTps = Number(stats.last_tps) > 0 ? Number(stats.last_tps) : Number(stats.avg_tps || 0);
+        const tps = rawTps.toFixed(1);
         document.getElementById("kTps").textContent = `${{tps}} tok/s`;
         const saved = Number(stats.estimated_cloud_usd_saved ?? 0).toFixed(4);
         document.getElementById("kSaved").textContent = `$${{saved}}`;
         const backendCount = Object.keys(routes.backends || {{}}).length || 1;
         document.getElementById("kBackends").textContent = backendCount;
+
+        const vramBar = document.getElementById("vramBar");
+        if (vramBar) {{
+          if (!vram) {{
+            vramBar.innerHTML = '<span class="rule-chip">VRAM status unavailable</span>';
+          }} else {{
+            const vModels = vram.models || [];
+            if (!vram.available) {{
+              vramBar.innerHTML = `<span class="rule-chip">Ollama /api/ps unavailable (${{esc(vram.error || "non-Ollama backend")}})</span>`;
+            }} else if (!vModels.length) {{
+              vramBar.innerHTML = '<span class="rule-chip">Ollama online — no models currently loaded in VRAM</span>';
+            }} else {{
+              const chips = vModels.map(m => {{
+                const offBadge = m.cpu_offload_pct > 0
+                  ? `<span class="badge badge-warn">CPU offload ${{Number(m.cpu_offload_pct).toFixed(1)}}%</span>`
+                  : `<span class="badge badge-ok">100% VRAM</span>`;
+                const ctxBadge = m.context_length
+                  ? `<span class="badge${{m.context_length <= 4096 ? ' badge-warn' : ''}}">ctx ${{Number(m.context_length)}}</span>`
+                  : "";
+                return `<div class="rule-chip">${{esc(m.name)}} <span>${{Number(m.size_vram_gb || 0).toFixed(2)}}/${{Number(m.size_gb || 0).toFixed(2)}} GB</span> ${{offBadge}} ${{ctxBadge}}</div>`;
+              }});
+              vramBar.innerHTML = chips.join("");
+            }}
+          }}
+        }}
 
         const rules = stats.rules_applied || {{}};
         const ruleKeys = Object.keys(rules);
@@ -367,7 +462,7 @@ def render_inspector_html() -> str:
           const isOpen = openIds.has(t.id) ? " open" : "";
           const rulesHtml = (t.rules && t.rules.length)
             ? t.rules.map(r => `<span class="badge">${{esc(r)}}</span>`).join(" ")
-            : '<span style="color:var(--muted)">clean pass</span>';
+            : '<span class="muted">clean pass</span>';
           const tokPrefix = t.prompt_tokens_estimated ? "~" : "";
           const tokBadge = t.prompt_tokens
             ? `<span class="badge${{t.context_warning ? ' badge-warn' : ''}}">${{tokPrefix}}${{Number(t.prompt_tokens || 0)}} tok</span>`
@@ -398,16 +493,16 @@ def render_inspector_html() -> str:
                 <div class="trace-meta">
                   <span class="pill pill-${{esc(t.outcome)}}">${{esc(t.outcome)}}</span>
                   <strong>${{esc(t.model)}}</strong>
-                  <span style="color:var(--muted)">via ${{esc(t.backend)}}</span>
-                  <span style="color:var(--muted)">HTTP ${{Number(t.status_code || 0)}}</span>
-                  <span style="color:var(--muted)">${{Number(t.latency_ms || 0)}}ms</span>
+                  <span class="muted">via ${{esc(t.backend)}}</span>
+                  <span class="muted">HTTP ${{Number(t.status_code || 0)}}</span>
+                  <span class="muted">${{Number(t.latency_ms || 0)}}ms</span>
                   ${{tokBadge}}
                   ${{kvBadge}}
                   ${{loopBadge}}
                 </div>
                 <div class="trace-meta">
                   <span>${{esc(t.time_str)}}</span>
-                  <span style="color:var(--muted)">${{esc(t.id)}}</span>
+                  <span class="muted">${{esc(t.id)}}</span>
                 </div>
               </div>
               <div class="trace-body">
@@ -416,7 +511,7 @@ def render_inspector_html() -> str:
                 ${{warnHtml}}
                 <div class="trace-toolbar">
                   <div>${{rulesHtml}}</div>
-                  <div style="display:flex;gap:6px;">
+                  <div class="btn-group">
                     <button class="btn-sm" data-action="export" data-mode="copy" data-id="${{esc(t.id)}}">Copy Sanitized Trace</button>
                     <button class="btn-sm" data-action="export" data-mode="download" data-id="${{esc(t.id)}}">Download JSON</button>
                   </div>
@@ -436,7 +531,13 @@ def render_inspector_html() -> str:
           `;
         }}).join("");
       }} catch (e) {{
-        document.getElementById("statusBadge").textContent = "OFFLINE";
+        if (mySeq === refreshSeq) {{
+          document.getElementById("statusBadge").textContent = "OFFLINE";
+        }}
+      }} finally {{
+        if (mySeq === refreshSeq) {{
+          refreshInFlight = false;
+        }}
       }}
     }}
 
@@ -463,6 +564,13 @@ def render_inspector_html() -> str:
       }}
     }});
 
+    document.getElementById("tokenBtn").onclick = () => {{
+      const entered = window.prompt("Enter CallBrace admin token (stored in sessionStorage for this tab only; leave blank to clear):", "");
+      if (entered !== null) {{
+        setStoredToken(entered.trim());
+        refresh(true);
+      }}
+    }};
     document.getElementById("pauseBtn").onclick = () => {{
       paused = !paused;
       document.getElementById("pauseBtn").textContent = paused ? "Resume" : "Pause";
@@ -470,15 +578,32 @@ def render_inspector_html() -> str:
       if (!paused) refresh();
     }};
     document.getElementById("clearBtn").onclick = async () => {{
-      await fetch("/_callbrace/traces", {{ method: "DELETE" }});
-      openIds.clear();
-      refresh();
+      if (!confirm("Clear all recorded traces from memory?")) return;
+      try {{
+        const delRes = await fetch("/_callbrace/traces", {{ method: "DELETE", headers: getAuthHeaders() }});
+        if (delRes.status === 401) {{
+          document.getElementById("statusBadge").textContent = "AUTH REQUIRED";
+          document.getElementById("tokenBtn").style.borderColor = "var(--yellow)";
+          return;
+        }}
+        if (!delRes.ok) {{
+          document.getElementById("statusBadge").textContent = "ERROR";
+          return;
+        }}
+        openIds.clear();
+        refresh(true);
+      }} catch (err) {{
+        document.getElementById("statusBadge").textContent = "ERROR";
+      }}
     }};
-    document.getElementById("modelFilter").oninput = refresh;
-    document.getElementById("repairedOnly").onchange = refresh;
+    document.getElementById("modelFilter").oninput = () => refresh(true);
+    document.getElementById("repairedOnly").onchange = () => refresh(true);
 
+    document.addEventListener("visibilitychange", () => {{
+      if (!document.hidden && !paused) refresh();
+    }});
     refresh();
-    setInterval(refresh, 2000);
+    setInterval(() => refresh(false), 2000);
   </script>
 </body>
 </html>

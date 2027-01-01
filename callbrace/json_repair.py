@@ -3,19 +3,41 @@
 from __future__ import annotations
 
 import ast
+import copy
 import json
+import math
 import re
 from typing import Any
 
-_FENCE_RE = re.compile(r"^\s*```(?:json|JSON)?\s*\n?(.*?)\n?\s*```\s*$", re.DOTALL)
-_TRAILING_COMMA_RE = re.compile(r",(\s*[}\]])")
+_FENCE_RE = re.compile(r"^```(?:json|JSON)?[ \t]*\r?\n?(.*?)```$", re.DOTALL)
+
+
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"Non-RFC-8259 JSON constant: {token}")
+
+
+def _has_non_finite_float(obj: Any) -> bool:
+    stack: list[Any] = [obj]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, float):
+            if not math.isfinite(cur):
+                return True
+        elif isinstance(cur, dict):
+            stack.extend(cur.values())
+        elif isinstance(cur, list):
+            stack.extend(cur)
+    return False
 
 
 def _try_loads(text: str) -> tuple[bool, Any]:
     try:
-        return True, json.loads(text)
-    except (json.JSONDecodeError, TypeError):
+        val = json.loads(text, parse_constant=_reject_json_constant)
+    except (json.JSONDecodeError, TypeError, ValueError, RecursionError):
         return False, None
+    if _has_non_finite_float(val):
+        return False, None
+    return True, val
 
 
 def _escape_newlines_in_strings(text: str) -> str:
@@ -44,6 +66,8 @@ def _escape_newlines_in_strings(text: str) -> str:
                 out.append("\\r")
             elif ch == "\t":
                 out.append("\\t")
+            elif ord(ch) < 0x20:
+                out.append(f"\\u{ord(ch):04x}")
             else:
                 out.append(ch)
         else:
@@ -94,44 +118,40 @@ def _escape_unescaped_inner_quotes(text: str) -> str:
     return "".join(out)
 
 
-def _close_truncated_json(text: str) -> str:
-    """Close unclosed string quotes and unbalanced `{` / `[` delimiters."""
+def _remove_trailing_commas(text: str) -> str:
+    """Remove trailing commas before `}` or `]` outside double-quoted JSON strings."""
+    out: list[str] = []
     in_string = False
     escaped = False
-    stack: list[str] = []
-
-    for ch in text:
+    n = len(text)
+    i = 0
+    while i < n:
+        ch = text[i]
         if escaped:
+            out.append(ch)
             escaped = False
+            i += 1
             continue
-        if ch == "\\":
-            if in_string:
-                escaped = True
+        if ch == "\\" and in_string:
+            out.append(ch)
+            escaped = True
+            i += 1
             continue
         if ch == '"':
             in_string = not in_string
+            out.append(ch)
+            i += 1
             continue
-        if in_string:
-            continue
-        if ch == "{":
-            stack.append("}")
-        elif ch == "[":
-            stack.append("]")
-        elif ch in ("}", "]"):
-            if stack and stack[-1] == ch:
-                stack.pop()
-
-    repaired = text.rstrip()
-    if in_string:
-        if repaired.endswith("\\") and not repaired.endswith("\\\\"):
-            repaired = repaired[:-1]
-        repaired += '"'
-
-    # Remove dangling comma or colon before closing
-    repaired = re.sub(r"[,:]\s*$", "", repaired)
-    while stack:
-        repaired += stack.pop()
-    return repaired
+        if not in_string and ch == ",":
+            j = i + 1
+            while j < n and text[j] in " \t\r\n":
+                j += 1
+            if j < n and text[j] in "}]":
+                i += 1
+                continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
 
 
 def _extract_balanced_object(text: str) -> str | None:
@@ -215,7 +235,7 @@ def _json_literals_to_python(text: str) -> str:
     return "".join(out)
 
 
-def repair_json_object(raw: Any) -> tuple[dict[str, Any] | None, list[str]]:
+def repair_json_object(raw: Any, _depth: int = 0) -> tuple[dict[str, Any] | None, list[str]]:
     """Parse and deterministically repair a JSON object from LLM tool arguments.
 
     Returns `(parsed_dict, applied_rules)`. If parsing fails completely, returns `(None, [])`.
@@ -223,7 +243,12 @@ def repair_json_object(raw: Any) -> tuple[dict[str, Any] | None, list[str]]:
     rules: list[str] = []
 
     if isinstance(raw, dict):
-        return raw, ["args_object_to_string"]
+        if _has_non_finite_float(raw):
+            return None, []
+        try:
+            return copy.deepcopy(raw), ["args_object_to_string"]
+        except RecursionError:
+            return None, []
 
     if raw is None or (isinstance(raw, str) and not raw.strip()):
         return {}, ["args_empty_to_object"]
@@ -239,26 +264,36 @@ def repair_json_object(raw: Any) -> tuple[dict[str, Any] | None, list[str]]:
         if isinstance(parsed, dict):
             return parsed, []
         # Handle double-encoded JSON string: "\"{\\\"a\\\": 1}\""
-        if isinstance(parsed, str):
-            ok2, inner = _try_loads(parsed.strip())
+        if isinstance(parsed, str) and _depth < 3:
+            inner_text = parsed.strip()
+            if not inner_text:
+                return None, []
+            ok2, inner = _try_loads(inner_text)
             if ok2 and isinstance(inner, dict):
                 return inner, ["args_double_encoded_json"]
-            repaired_inner, inner_rules = repair_json_object(parsed)
+            repaired_inner, inner_rules = repair_json_object(inner_text, _depth=_depth + 1)
             if repaired_inner is not None:
                 return repaired_inner, ["args_double_encoded_json", *inner_rules]
         return None, []
 
-    # 2. Strip markdown code fences
-    fence_match = _FENCE_RE.match(text)
-    if fence_match:
-        text = fence_match.group(1).strip()
+    # 2. Strip markdown code fences (O(n) guard prevents backtracking on unclosed fences)
+    if text.startswith("```") and text.endswith("```") and len(text) >= 6:
+        inner = text[3:-3]
+        if inner[:4].lower() == "json":
+            inner = inner[4:]
+        inner = inner.lstrip(" \t")
+        if inner.startswith("\r\n"):
+            inner = inner[2:]
+        elif inner.startswith("\n"):
+            inner = inner[1:]
+        text = inner.strip()
         rules.append("args_strip_markdown_fence")
         ok, parsed = _try_loads(text)
         if ok and isinstance(parsed, dict):
             return parsed, rules
 
-    # 3. Extract first `{...}` if wrapped in extra prose
-    if not text.startswith("{") and "{" in text:
+    # 3. Extract first `{...}` if wrapped in extra prose (never coerce a top-level JSON array)
+    if not text.startswith("{") and not text.startswith("[") and "{" in text:
         extracted = _extract_balanced_object(text)
         if extracted:
             text = extracted.strip()
@@ -276,8 +311,8 @@ def repair_json_object(raw: Any) -> tuple[dict[str, Any] | None, list[str]]:
         if ok and isinstance(parsed, dict):
             return parsed, rules
 
-    # 5. Remove trailing commas before `}` or `]`
-    no_trailing = _TRAILING_COMMA_RE.sub(r"\1", text)
+    # 5. Remove trailing commas before `}` or `]` (string-aware)
+    no_trailing = _remove_trailing_commas(text)
     if no_trailing != text:
         text = no_trailing
         rules.append("args_remove_trailing_comma")
@@ -293,18 +328,10 @@ def repair_json_object(raw: Any) -> tuple[dict[str, Any] | None, list[str]]:
             rules.append("args_escape_inner_quotes")
             return parsed, rules
 
-    # 7. Close truncated strings/brackets/braces
-    closed = _close_truncated_json(text)
-    if closed != text:
-        closed_clean = _TRAILING_COMMA_RE.sub(r"\1", closed)
-        ok, parsed = _try_loads(closed_clean)
-        if ok and isinstance(parsed, dict):
-            rules.append("args_close_truncated_json")
-            return parsed, rules
-
+    # 7. (v2.4.1) Do NOT fabricate closing quotes/braces on truncated JSON — leave truncated args unrepaired.
     # 8. Python-literal fallback (single quotes, True/False/None, or mixed JSON literals + single quotes)
     candidates: list[str] = []
-    for base in (text, closed):
+    for base in (text,):
         if base not in candidates:
             candidates.append(base)
         py_lit = _json_literals_to_python(base)
@@ -314,12 +341,12 @@ def repair_json_object(raw: Any) -> tuple[dict[str, Any] | None, list[str]]:
     for candidate in candidates:
         try:
             py_val = ast.literal_eval(candidate)
-            if isinstance(py_val, dict):
-                # Ensure JSON-serializable
-                json.dumps(py_val)
+            if isinstance(py_val, dict) and all(isinstance(k, str) for k in py_val.keys()):
+                # Ensure JSON-serializable (reject NaN/Infinity)
+                json.dumps(py_val, allow_nan=False)
                 rules.append("args_python_literal_to_json")
                 return py_val, rules
-        except (ValueError, SyntaxError, TypeError):
+        except (ValueError, SyntaxError, TypeError, RecursionError, MemoryError):
             pass
 
     return None, []

@@ -6,30 +6,30 @@ import copy
 import difflib
 import html
 import json
+import math
 import re
 import uuid
 from typing import Any
 
-from .json_repair import repair_json_object
+from .json_repair import _has_non_finite_float, _reject_json_constant, repair_json_object
 
-_THINK_TAG_RE = re.compile(r"<think>(.*?)</think>", re.DOTALL | re.IGNORECASE)
 _TOOL_CALL_TAG_RE = re.compile(
-    r"<tool_call>\s*(.*?)\s*</tool_call>", re.DOTALL | re.IGNORECASE
+    r"<tool_call>((?:(?!</?tool_call>).)*?)</tool_call>", re.DOTALL | re.IGNORECASE
 )
 _PHI_TOOL_TOKEN_RE = re.compile(r"<\|/?tool_call\|>", re.IGNORECASE)
 _MISTRAL_TAG_RE = re.compile(r"\[TOOL_CALLS\]\s*(\[.*\])", re.DOTALL)
-_MISTRAL_ARGS_TAG_RE = re.compile(r"([A-Za-z_][A-Za-z0-9_.-]*)\[ARGS\]\s*")
+_MISTRAL_ARGS_TAG_RE = re.compile(r"\b([A-Za-z_][A-Za-z0-9_.-]*)\[ARGS\]\s*")
 _XML_FUNC_ATTR_RE = re.compile(
     r"""<(?:function|tool_call)\s+name\s*=\s*["']([A-Za-z_][A-Za-z0-9_.-]*)["']\s+"""
     r"""(?:arguments|parameters|args)\s*=\s*(["'])\s*""",
     re.IGNORECASE,
 )
 _XML_FUNC_BODY_RE = re.compile(
-    r"""<function(?:\s*=\s*|\s+name\s*=\s*["'])([A-Za-z_][A-Za-z0-9_.-]*)["']?\s*>\s*(.*?)\s*</function>""",
+    r"""<function(?:[ \t]*=[ \t]*|[ \t]+name[ \t]*=[ \t]*["'])([A-Za-z_][A-Za-z0-9_.-]*)["']?[ \t]*>((?:(?!<function[\s=]|</function>).)*?)</function>""",
     re.DOTALL | re.IGNORECASE,
 )
 _XML_PARAM_EQ_RE = re.compile(
-    r"""<parameter\s*=\s*["']?([A-Za-z_][A-Za-z0-9_.-]*)["']?\s*>(.*?)</parameter>""",
+    r"""<parameter\s*=\s*["']?([A-Za-z_][A-Za-z0-9_.-]*)["']?\s*>((?:(?!<parameter\s*=|</parameter>).)*?)</parameter>""",
     re.DOTALL | re.IGNORECASE,
 )
 _XML_DUP_PARAM_CLOSE_RE = re.compile(r"(?:</parameter>\s*){2,}", re.IGNORECASE)
@@ -38,15 +38,15 @@ _XML_NESTED_NAME_RE = re.compile(
     re.DOTALL | re.IGNORECASE,
 )
 _XML_NESTED_ARGS_RE = re.compile(
-    r"<(?:arguments|parameters|args)>\s*(.*?)\s*</(?:arguments|parameters|args)>",
+    r"<(?:arguments|parameters|args)>((?:(?!<(?:arguments|parameters|args)>|</(?:arguments|parameters|args)>).)*?)</(?:arguments|parameters|args)>",
     re.DOTALL | re.IGNORECASE,
 )
 _XML_CHILD_TAG_RE = re.compile(
-    r"<([A-Za-z_][A-Za-z0-9_.-]*)\s*>(.*?)</\1>",
+    r"<([A-Za-z_][A-Za-z0-9_.-]*)\s*>((?:(?!<\1\s*>|</\1>).)*?)</\1>",
     re.DOTALL,
 )
 _EMPTY_FENCE_RE = re.compile(r"```[A-Za-z0-9_-]*\s*```", re.DOTALL)
-_CODE_BLOCK_RE = re.compile(r"```[a-zA-Z0-9_-]*[ \t]*\r?\n(.*?)\r?\n?[ \t]*```", re.DOTALL)
+_CODE_BLOCK_RE = re.compile(r"```[a-zA-Z0-9_-]*[ \t]*(?:\r?\n|(?=[{\[]))(.*?)```", re.DOTALL)
 
 
 def _index_tools(tools: list[dict[str, Any]] | None) -> dict[str, dict[str, Any]]:
@@ -68,22 +68,45 @@ def _normalize_ident(name: str) -> str:
     return re.sub(r"_+", "_", s).strip("_")
 
 
+_MUTATING_TOOL_TOKENS = (
+    "delete", "remove", "unlink", "drop", "truncate", "write", "edit", "patch",
+    "exec", "bash", "shell", "command", "run", "rm", "kill", "reset", "push",
+    "chmod", "chown", "create", "update", "replace", "insert", "apply",
+)
+
+
+def _is_mutating_tool_name(name: str) -> bool:
+    low = _normalize_ident(name)
+    parts = set(low.split("_"))
+    return any(tok in parts for tok in _MUTATING_TOOL_TOKENS)
+
+
 def _match_tool_name(
     name: str, known_tools: dict[str, dict[str, Any]], allow_fuzzy: bool
 ) -> tuple[str, str | None]:
     if not known_tools or name in known_tools:
         return name, None
-    if not allow_fuzzy:
-        return name, None
 
-    norm_target = _normalize_ident(name)
+    # Deterministic, lossless normalization always allowed: case, -/_ separators, functions./tools. prefix
+    stripped = re.sub(r"^(?:functions\.|tools\.)", "", name.strip())
+    if stripped in known_tools:
+        return stripped, "resp_fuzzy_tool_name_case"
+
+    norm_target = _normalize_ident(stripped)
     norm_matches = [k for k in known_tools if _normalize_ident(k) == norm_target]
     if len(norm_matches) == 1:
         return norm_matches[0], "resp_fuzzy_tool_name_case"
 
-    close = difflib.get_close_matches(name, list(known_tools.keys()), n=2, cutoff=0.82)
+    # Opt-in difflib typo guessing — never map a non-mutating name onto a mutating tool
+    if not allow_fuzzy:
+        return name, None
+
+    close = difflib.get_close_matches(stripped, list(known_tools.keys()), n=2, cutoff=0.82)
     if len(close) == 1:
-        return close[0], "resp_fuzzy_tool_name_typo"
+        candidate = close[0]
+        if _is_mutating_tool_name(candidate) and not _is_mutating_tool_name(stripped):
+            return name, None
+        return candidate, "resp_fuzzy_tool_name_typo"
     return name, None
 
 
@@ -117,17 +140,70 @@ def _unquote_enum_value(val: str, prop_schema: dict[str, Any]) -> tuple[str, boo
     return val, False
 
 
+def _resolve_allowed_types(prop_schema: dict[str, Any]) -> set[str]:
+    """Extract all allowed JSON Schema types from `type` (str/list) and `anyOf`/`oneOf`."""
+    allowed: set[str] = set()
+    raw_type = prop_schema.get("type")
+    if isinstance(raw_type, str):
+        allowed.add(raw_type)
+    elif isinstance(raw_type, list):
+        for t in raw_type:
+            if isinstance(t, str):
+                allowed.add(t)
+    for comb in ("anyOf", "oneOf"):
+        subs = prop_schema.get(comb)
+        if isinstance(subs, list):
+            for sub in subs:
+                if isinstance(sub, dict):
+                    st = sub.get("type")
+                    if isinstance(st, str):
+                        allowed.add(st)
+                    elif isinstance(st, list):
+                        for t in st:
+                            if isinstance(t, str):
+                                allowed.add(t)
+    return allowed
+
+
+def _matches_json_type(val: Any, expected: str) -> bool:
+    if expected == "null":
+        return val is None
+    if expected == "string":
+        return isinstance(val, str)
+    if expected == "integer":
+        return isinstance(val, int) and not isinstance(val, bool)
+    if expected == "number":
+        return isinstance(val, (int, float)) and not isinstance(val, bool)
+    if expected == "boolean":
+        return isinstance(val, bool)
+    if expected == "array":
+        return isinstance(val, list)
+    if expected == "object":
+        return isinstance(val, dict)
+    return True
+
+
 def _coerce_value(val: Any, prop_schema: dict[str, Any]) -> tuple[Any, bool]:
-    expected = prop_schema.get("type")
+    allowed_types = _resolve_allowed_types(prop_schema)
+    if val is None and "null" in allowed_types:
+        return None, False
+    non_null = [t for t in allowed_types if t != "null"]
+    if len(non_null) == 1:
+        expected: Any = non_null[0]
+    else:
+        expected = prop_schema.get("type")
     if expected == "integer" and isinstance(val, str):
         s = val.strip()
-        if re.fullmatch(r"-?\d+", s):
+        # Reject leading-zero strings (e.g. "01234", "-01234") to prevent silent ID/ZIP corruption
+        if re.fullmatch(r"-?(?:0|[1-9]\d*)", s):
             return int(s), True
     elif expected == "integer" and isinstance(val, float) and val.is_integer():
         return int(val), True
     elif expected == "number" and isinstance(val, str):
         try:
-            return float(val.strip()), True
+            num = float(val.strip())
+            if math.isfinite(num):
+                return num, True
         except ValueError:
             pass
     elif expected == "boolean" and isinstance(val, str):
@@ -137,7 +213,9 @@ def _coerce_value(val: Any, prop_schema: dict[str, Any]) -> tuple[Any, bool]:
         if low == "false":
             return False, True
     elif expected == "string":
-        if isinstance(val, (int, float, bool)):
+        if isinstance(val, bool):
+            return ("true" if val else "false"), True
+        if isinstance(val, int) or (isinstance(val, float) and math.isfinite(val)):
             return str(val), True
         if isinstance(val, list) and all(isinstance(x, str) for x in val):
             return "\n".join(val), True
@@ -146,20 +224,20 @@ def _coerce_value(val: Any, prop_schema: dict[str, Any]) -> tuple[Any, bool]:
     elif expected == "array":
         if isinstance(val, str):
             try:
-                parsed = json.loads(val)
-                if isinstance(parsed, list):
+                parsed = json.loads(val, parse_constant=_reject_json_constant)
+                if isinstance(parsed, list) and not _has_non_finite_float(parsed):
                     return parsed, True
-            except json.JSONDecodeError:
+            except (json.JSONDecodeError, ValueError, RecursionError):
                 pass
         elif isinstance(val, dict):
             # Single edit/item object where schema expects array of objects
             return [val], True
     elif expected == "object" and isinstance(val, str):
         try:
-            parsed = json.loads(val)
-            if isinstance(parsed, dict):
+            parsed = json.loads(val, parse_constant=_reject_json_constant)
+            if isinstance(parsed, dict) and not _has_non_finite_float(parsed):
                 return parsed, True
-        except json.JSONDecodeError:
+        except (json.JSONDecodeError, ValueError, RecursionError):
             pass
     return val, False
 
@@ -173,9 +251,16 @@ def _unwrap_nested_args(
     if not isinstance(props, dict):
         props = {}
 
+    _wrapper_meta_keys = {"type", "name", "function"}
     for wrapper_key in ("parameters", "arguments", "args"):
         inner = args.get(wrapper_key)
         if isinstance(inner, dict) and wrapper_key not in props:
+            other_keys = set(args.keys()) - {wrapper_key}
+            if other_keys and not other_keys.issubset(_wrapper_meta_keys):
+                continue
+            # Avoid dropping real schema properties (e.g. `type`/`name`/`function`) declared in the tool schema
+            if any(k in props for k in other_keys):
+                continue
             # Make sure we're not unwrapping a JSON Schema definition (`{"properties": ..., "type": "object"}`)
             if isinstance(inner.get("properties"), dict) and inner.get("type") == "object":
                 continue
@@ -194,6 +279,23 @@ def _is_schema_echo(args: dict[str, Any], fn_schema: dict[str, Any]) -> bool:
         return False
     return isinstance(args.get("properties"), dict) and (
         args.get("type") == "object" or isinstance(args.get("required"), list)
+    )
+
+
+def _is_prop_nullable(prop_schema: Any) -> bool:
+    if not isinstance(prop_schema, dict):
+        return False
+    if prop_schema.get("nullable") is True:
+        return True
+    p_type = prop_schema.get("type")
+    return (
+        p_type == "null"
+        or (isinstance(p_type, list) and "null" in p_type)
+        or any(
+            isinstance(sub, dict) and sub.get("type") == "null"
+            for comb in ("anyOf", "oneOf")
+            for sub in (prop_schema.get(comb) if isinstance(prop_schema.get(comb), list) else [])
+        )
     )
 
 
@@ -220,13 +322,29 @@ def _remap_arg_aliases(
                 out[norm_props[nk]] = out.pop(k)
                 changed = True
 
-    # 2. If there is exactly 1 missing required key and 1 unknown extra key, remap unambiguously
+    # 2. If there is exactly 1 missing required key and 1 unknown extra key, remap only if names are plausibly related
     required = [r for r in (params.get("required") or []) if r in props]
-    missing_req = [r for r in required if r not in out or out[r] is None]
+    missing_req = [
+        r for r in required
+        if r not in out or (out[r] is None and not _is_prop_nullable(props.get(r)))
+    ]
     unknown_keys = [k for k in out if k not in props]
     if len(missing_req) == 1 and len(unknown_keys) == 1:
-        out[missing_req[0]] = out.pop(unknown_keys[0])
-        changed = True
+        nk = _normalize_ident(unknown_keys[0])
+        nr = _normalize_ident(missing_req[0])
+        sim = difflib.SequenceMatcher(None, nk, nr).ratio()
+        _SYNONYM_GROUPS = (
+            {"file", "filepath", "filename", "path", "target", "targetpath"},
+            {"cmd", "command", "shell", "script"},
+            {"query", "q", "search", "pattern", "regex"},
+            {"dir", "directory", "folder", "cwd", "workdir"},
+            {"content", "text", "body", "data", "code"},
+            {"url", "uri", "href", "link", "endpoint"},
+        )
+        same_group = any(nk in g and nr in g for g in _SYNONYM_GROUPS)
+        if sim >= 0.75 or same_group:
+            out[missing_req[0]] = out.pop(unknown_keys[0])
+            changed = True
 
     return out, changed
 
@@ -252,10 +370,11 @@ def _coerce_arguments(
         prop_schema = props.get(k)
         if isinstance(prop_schema, dict):
             # Drop explicit `null` for optional non-nullable parameters
-            if v is None and k not in required and prop_schema.get("type") != "null":
-                out.pop(k, None)
-                stripped_null = True
-                continue
+            if v is None and k not in required:
+                if not _is_prop_nullable(prop_schema):
+                    out.pop(k, None)
+                    stripped_null = True
+                    continue
             if isinstance(v, str):
                 unq, did_unquote = _unquote_enum_value(v, prop_schema)
                 if did_unquote:
@@ -297,7 +416,8 @@ def _validate_arguments(
     required = params.get("required")
     if isinstance(required, list):
         for req_key in required:
-            if req_key not in args or args[req_key] is None:
+            prop_schema = props.get(req_key) if isinstance(props, dict) else None
+            if req_key not in args or (args[req_key] is None and not _is_prop_nullable(prop_schema)):
                 hint = ""
                 if unknown_keys:
                     close = difflib.get_close_matches(req_key, unknown_keys, n=1, cutoff=0.55)
@@ -322,38 +442,47 @@ def _validate_arguments(
             prop = props[key]
             if not isinstance(prop, dict):
                 continue
-            expected = prop.get("type")
-            if expected == "string" and not isinstance(val, str):
-                errors.append(
-                    f"Tool '{tool_name}' parameter '{key}' must be a string."
-                )
-            elif expected == "integer" and (
-                isinstance(val, bool) or not isinstance(val, int)
-            ):
-                errors.append(
-                    f"Tool '{tool_name}' parameter '{key}' must be an integer."
-                )
-            elif expected == "number" and (
-                isinstance(val, bool) or not isinstance(val, (int, float))
-            ):
-                errors.append(
-                    f"Tool '{tool_name}' parameter '{key}' must be a number."
-                )
-            elif expected == "boolean" and not isinstance(val, bool):
-                errors.append(
-                    f"Tool '{tool_name}' parameter '{key}' must be a boolean."
-                )
-            elif expected == "array" and not isinstance(val, list):
-                errors.append(
-                    f"Tool '{tool_name}' parameter '{key}' must be an array."
-                )
-            elif expected == "object" and not isinstance(val, dict):
-                errors.append(
-                    f"Tool '{tool_name}' parameter '{key}' must be an object."
-                )
+            allowed_types = set(_resolve_allowed_types(prop))
+            if prop.get("nullable") is True and allowed_types:
+                allowed_types.add("null")
+            if allowed_types and not any(_matches_json_type(val, t) for t in allowed_types):
+                if len(allowed_types) == 1:
+                    only_t = next(iter(allowed_types))
+                    art = "an" if only_t[0] in "aeiou" else "a"
+                    errors.append(
+                        f"Tool '{tool_name}' parameter '{key}' must be {art} {only_t}."
+                    )
+                else:
+                    expected_label = " or ".join(sorted(allowed_types))
+                    errors.append(
+                        f"Tool '{tool_name}' parameter '{key}' must be {expected_label}."
+                    )
+
+            is_null_allowed = val is None and _is_prop_nullable(prop)
+            if "const" in prop and not is_null_allowed:
+                expected_const = prop["const"]
+                if not ((isinstance(val, bool) == isinstance(expected_const, bool)) and val == expected_const):
+                    errors.append(
+                        f"Tool '{tool_name}' parameter '{key}' must equal {expected_const!r}, got {val!r}."
+                    )
+
+            if isinstance(val, list):
+                min_items = prop.get("minItems")
+                if isinstance(min_items, int) and not isinstance(min_items, bool) and len(val) < min_items:
+                    errors.append(
+                        f"Tool '{tool_name}' parameter '{key}' must have at least {min_items} items, got {len(val)}."
+                    )
+                max_items = prop.get("maxItems")
+                if isinstance(max_items, int) and not isinstance(max_items, bool) and len(val) > max_items:
+                    errors.append(
+                        f"Tool '{tool_name}' parameter '{key}' must have at most {max_items} items, got {len(val)}."
+                    )
 
             enum_vals = prop.get("enum")
-            if isinstance(enum_vals, list) and val not in enum_vals:
+            if isinstance(enum_vals, list) and not is_null_allowed and not any(
+                (isinstance(val, bool) == isinstance(ev, bool)) and val == ev
+                for ev in enum_vals
+            ):
                 errors.append(
                     f"Tool '{tool_name}' parameter '{key}' must be one of {enum_vals}, got {val!r}."
                 )
@@ -448,6 +577,60 @@ def _extract_candidate_dict_as_calls(
     ]
 
 
+_MAX_JSON_SCAN_ATTEMPTS = 256
+
+
+def _extract_multiple_json_calls_with_spans(
+    text: str,
+    known_tools: dict[str, dict[str, Any]],
+    allow_fuzzy: bool,
+    *,
+    allow_bare_args_infer: bool = False,
+) -> tuple[list[dict[str, Any]], list[tuple[int, int]]]:
+    """Extract one or more tool-call objects and their character spans with bounded scan work."""
+    decoder = json.JSONDecoder()
+    calls: list[dict[str, Any]] = []
+    spans: list[tuple[int, int]] = []
+    idx = 0
+    length = len(text)
+    attempts = 0
+
+    while idx < length and attempts < _MAX_JSON_SCAN_ATTEMPTS:
+        next_obj = text.find("{", idx)
+        next_arr = text.find("[", idx)
+        candidates = [p for p in (next_obj, next_arr) if p != -1]
+        if not candidates:
+            break
+        start = min(candidates)
+        attempts += 1
+        try:
+            parsed, end = decoder.raw_decode(text, start)
+        except (json.JSONDecodeError, RecursionError):
+            idx = start + 1
+            continue
+
+        found_here: list[dict[str, Any]] = []
+        if isinstance(parsed, list):
+            for item in parsed:
+                found_here.extend(
+                    _extract_candidate_dict_as_calls(
+                        item, known_tools, allow_fuzzy, allow_bare_args_infer=allow_bare_args_infer
+                    )
+                )
+        elif isinstance(parsed, dict):
+            found_here.extend(
+                _extract_candidate_dict_as_calls(
+                    parsed, known_tools, allow_fuzzy, allow_bare_args_infer=allow_bare_args_infer
+                )
+            )
+        if found_here:
+            calls.extend(found_here)
+            spans.append((start, end))
+        idx = end
+
+    return calls, spans
+
+
 def _extract_multiple_json_calls(
     text: str,
     known_tools: dict[str, dict[str, Any]],
@@ -456,39 +639,9 @@ def _extract_multiple_json_calls(
     allow_bare_args_infer: bool = False,
 ) -> list[dict[str, Any]]:
     """Extract one or more tool-call objects from a JSON array or consecutive bare JSON objects."""
-    decoder = json.JSONDecoder()
-    calls: list[dict[str, Any]] = []
-    idx = 0
-    length = len(text)
-
-    while idx < length:
-        next_obj = text.find("{", idx)
-        next_arr = text.find("[", idx)
-        candidates = [p for p in (next_obj, next_arr) if p != -1]
-        if not candidates:
-            break
-        start = min(candidates)
-        try:
-            parsed, end = decoder.raw_decode(text, start)
-        except json.JSONDecodeError:
-            idx = start + 1
-            continue
-
-        if isinstance(parsed, list):
-            for item in parsed:
-                calls.extend(
-                    _extract_candidate_dict_as_calls(
-                        item, known_tools, allow_fuzzy, allow_bare_args_infer=allow_bare_args_infer
-                    )
-                )
-        elif isinstance(parsed, dict):
-            calls.extend(
-                _extract_candidate_dict_as_calls(
-                    parsed, known_tools, allow_fuzzy, allow_bare_args_infer=allow_bare_args_infer
-                )
-            )
-        idx = end
-
+    calls, _ = _extract_multiple_json_calls_with_spans(
+        text, known_tools, allow_fuzzy, allow_bare_args_infer=allow_bare_args_infer
+    )
     return calls
 
 
@@ -496,17 +649,22 @@ def _extract_mistral_args_calls(
     text: str, known_tools: dict[str, dict[str, Any]], allow_fuzzy: bool
 ) -> tuple[list[dict[str, Any]], str]:
     """Extract one or more Ministral-3 `tool_name[ARGS]{...}` calls from content."""
+    if "[ARGS]" not in text:
+        return [], text
     decoder = json.JSONDecoder()
     calls: list[dict[str, Any]] = []
     spans: list[tuple[int, int]] = []
-    for m in _MISTRAL_ARGS_TAG_RE.finditer(text):
+    matches = list(_MISTRAL_ARGS_TAG_RE.finditer(text))
+    for i_m, m in enumerate(matches):
         raw_name = m.group(1)
         start = m.end()
+        next_start = matches[i_m + 1].start() if i_m + 1 < len(matches) else len(text)
         try:
             parsed, end = decoder.raw_decode(text, start)
-        except json.JSONDecodeError:
-            parsed, _ = repair_json_object(text[start:])
-            end = len(text)
+        except (json.JSONDecodeError, RecursionError):
+            slice_text = text[start:next_start]
+            parsed, _ = repair_json_object(slice_text)
+            end = next_start
         if not isinstance(parsed, dict):
             continue
         matched_name, _ = _match_tool_name(raw_name, known_tools, allow_fuzzy)
@@ -540,7 +698,7 @@ def _parse_xml_scalar_value(raw_val: str) -> Any:
     if val[0] in ("{", "["):
         try:
             return json.loads(val)
-        except json.JSONDecodeError:
+        except (json.JSONDecodeError, RecursionError):
             if val[0] == "{":
                 repaired, _ = repair_json_object(val)
                 if isinstance(repaired, dict):
@@ -550,7 +708,7 @@ def _parse_xml_scalar_value(raw_val: str) -> Any:
             parsed = json.loads(val)
             if isinstance(parsed, str):
                 return parsed
-        except json.JSONDecodeError:
+        except (json.JSONDecodeError, RecursionError):
             # Handle regex/backslash strings like `"\d+\.\d+"` where JSON escape is invalid
             return val[1:-1]
     return val
@@ -593,7 +751,7 @@ def _extract_xml_function_calls(
                 if close_m:
                     parsed = obj
                     end_pos = json_end + close_m.end()
-        except json.JSONDecodeError:
+        except (json.JSONDecodeError, RecursionError):
             pass
 
         if parsed is None:
@@ -704,7 +862,7 @@ def _extract_xml_nested_tool_call(
             elif "<parameter" in args_body.lower():
                 args_obj = _extract_xml_param_eq_body(args_body)
             else:
-                for child_m in _XML_CHILD_TAG_RE.finditer(args_body):
+                for child_m in (_XML_CHILD_TAG_RE.finditer(args_body) if "</" in args_body else ()):
                     key = child_m.group(1).strip()
                     args_obj[key] = _parse_xml_scalar_value(child_m.group(2))
     else:
@@ -713,7 +871,7 @@ def _extract_xml_nested_tool_call(
         if "<parameter" in remainder.lower():
             args_obj = _extract_xml_param_eq_body(remainder)
         else:
-            for child_m in _XML_CHILD_TAG_RE.finditer(remainder):
+            for child_m in (_XML_CHILD_TAG_RE.finditer(remainder) if "</" in remainder else ()):
                 key = child_m.group(1).strip()
                 if key.lower() not in ("name", "tool_name", "function_name", "function"):
                     args_obj[key] = _parse_xml_scalar_value(child_m.group(2))
@@ -732,11 +890,11 @@ def _extract_xml_nested_tool_call(
 
 
 _GEMMA4_CALL_RE = re.compile(
-    r"(?:<\|call(?:\|>|>|:))?\bcall:(?:[a-zA-Z0-9_.-]+:)?([a-zA-Z0-9_.-]+)\s*(\{)",
-    re.DOTALL,
+    r"(?:<\|call(?:\|>|>|:)|(?:^|\n)\s*call:|(?<=[}|>])\s*call:)(?:[a-zA-Z0-9_.-]+:)?([a-zA-Z0-9_.-]+)\s*(\{)",
+    re.DOTALL | re.IGNORECASE,
 )
 _UNQUOTED_KEY_TOKEN_RE = re.compile(
-    r'"(?:\\.|[^"\\])*"|([\{,]\s*)([a-zA-Z_][a-zA-Z0-9_-]*)\s*:',
+    r'"[^"\\]*(?:\\.[^"\\]*)*"|\'[^\'\\]*(?:\\.[^\'\\]*)*\'|([\{,][ \t\r\n]*)([a-zA-Z_][a-zA-Z0-9_-]*)[ \t\r\n]*:',
 )
 
 
@@ -757,13 +915,17 @@ def _extract_gemma4_call_syntax(
     """Extract leaked Gemma 4 native `call:func{key:"val"}` or `<|call:func{key:<|"|>val<|"|>}|>`
     tool calls (ollama/ollama#20578) without touching unrelated prose or unknown tool names.
     """
-    if "call:" not in text:
+    low_text = text.lower()
+    if "call:" not in low_text and "<|call" not in low_text:
         return [], text
 
     calls: list[dict[str, Any]] = []
     spans: list[tuple[int, int]] = []
+    last_span_end = 0
 
     for m in _GEMMA4_CALL_RE.finditer(text):
+        if m.start() < last_span_end:
+            continue
         raw_name = m.group(1)
         matched_name, _ = _match_tool_name(raw_name, known_tools, allow_fuzzy)
         if known_tools and matched_name not in known_tools:
@@ -771,31 +933,60 @@ def _extract_gemma4_call_syntax(
 
         brace_start = m.start(2)
         depth = 0
-        in_str = False
+        quote_mode: str | None = None
         esc = False
         end_idx = -1
         i = brace_start
         n = len(text)
+        raw_chars: list[str] = []
         while i < n:
-            # Treat Gemma 4 `<|"|>` as a quote delimiter during brace scanning
             if text.startswith('<|"|>', i):
-                in_str = not in_str
+                if quote_mode is None:
+                    quote_mode = '<|"|>'
+                    raw_chars.append('"')
+                elif quote_mode == '<|"|>':
+                    quote_mode = None
+                    raw_chars.append('"')
+                else:
+                    raw_chars.append('<|\\"|>')
                 i += 5
                 continue
             ch = text[i]
+            if quote_mode == '<|"|>':
+                if ch == '"':
+                    raw_chars.append('\\"')
+                elif ch == "\\":
+                    raw_chars.append("\\\\")
+                elif ch == "\n":
+                    raw_chars.append("\\n")
+                elif ch == "\r":
+                    raw_chars.append("\\r")
+                elif ch == "\t":
+                    raw_chars.append("\\t")
+                elif ord(ch) < 0x20:
+                    raw_chars.append(f"\\u{ord(ch):04x}")
+                else:
+                    raw_chars.append(ch)
+                i += 1
+                continue
+            raw_chars.append(ch)
             if esc:
                 esc = False
                 i += 1
                 continue
-            if ch == "\\" and in_str:
+            if ch == "\\" and quote_mode in ('"', "'"):
                 esc = True
                 i += 1
                 continue
-            if ch == '"':
-                in_str = not in_str
+            if ch == '"' and quote_mode in (None, '"'):
+                quote_mode = None if quote_mode == '"' else '"'
                 i += 1
                 continue
-            if not in_str:
+            if ch == "'" and quote_mode in (None, "'"):
+                quote_mode = None if quote_mode == "'" else "'"
+                i += 1
+                continue
+            if quote_mode is None:
                 if ch == "{":
                     depth += 1
                 elif ch == "}":
@@ -807,7 +998,7 @@ def _extract_gemma4_call_syntax(
         if end_idx == -1:
             continue
 
-        raw_obj = text[brace_start:end_idx].replace('<|"|>', '"')
+        raw_obj = "".join(raw_chars)
         parsed, _ = repair_json_object(raw_obj)
         if parsed is None:
             quoted_obj = _quote_unquoted_json_keys(raw_obj)
@@ -819,7 +1010,9 @@ def _extract_gemma4_call_syntax(
         if span_start >= 2 and text[span_start - 2 : span_start] == "<|":
             span_start -= 2
         span_end = end_idx
-        if text.startswith("|>", span_end):
+        if text.startswith("<|call|>", span_end):
+            span_end += 8
+        elif text.startswith("|>", span_end):
             span_end += 2
 
         calls.append(
@@ -833,6 +1026,7 @@ def _extract_gemma4_call_syntax(
             }
         )
         spans.append((span_start, span_end))
+        last_span_end = span_end
 
     if not calls:
         return [], text
@@ -849,19 +1043,76 @@ def _extract_gemma4_call_syntax(
     return calls, remaining
 
 
+_TOOL_START_MARKERS_RE = re.compile(
+    r'<tool_call\b|<\|tool_call\|>|<function[=\s]|\[TOOL_CALLS\]|\[ARGS\]|```json\b|```(?:tool_call|tool)?[ \t]*(?:\r?\n[ \t]*)?[\{\[]|<\|call(?:[:>]|\|>)|(?<![A-Za-z0-9_])call:[A-Za-z_][A-Za-z0-9_.-]*[ \t]*\{|(?:^|\n|[ \t])\{[ \t\r\n]*"(?:name|tool|function)"[ \t\r\n]*:',
+    re.IGNORECASE,
+)
+
+
+_THINK_OPEN_RE = re.compile(r"<think[ \t]*>", re.IGNORECASE)
+_THINK_CLOSE_RE = re.compile(r"</think[ \t]*>", re.IGNORECASE)
+
+
 def _apply_think_firewall(text: str) -> str:
     """Strict `</think>` one-way gate (fixes lmstudio-bug-tracker#1592).
 
-    Never scan inside `<think>...</think>` or an unclosed `<think>` block for inline tool calls.
+    Iteratively strips `<think>...</think>` blocks, unclosed `<think>`, and orphan leading `</think>`
+    ONLY when they appear before the first real tool-call marker outside reasoning, so literal
+    `<think>` / `</think>` tags inside tool-call arguments (across all syntaxes) are preserved verbatim.
     """
-    low = text.lower()
-    if "</think>" in low:
-        idx = low.rfind("</think>")
-        return text[idx + len("</think>") :].strip()
-    if "<think>" in low:
-        idx = low.find("<think>")
-        return text[:idx].strip()
-    return text
+    cur = text
+    for _ in range(256):
+        tc_match = _TOOL_START_MARKERS_RE.search(cur)
+        first_tc = tc_match.start() if tc_match is not None else -1
+        open_m = _THINK_OPEN_RE.search(cur)
+        close_m = _THINK_CLOSE_RE.search(cur)
+        start_think = open_m.start() if open_m is not None else -1
+        end_think = close_m.start() if close_m is not None else -1
+
+        if first_tc != -1 and start_think != -1 and first_tc < start_think:
+            if cur[first_tc:first_tc + 3] == "```" and cur[tc_match.end():start_think].strip() == "":
+                first_tc = -1
+
+        # 1. Leading <think> before any real tool-call marker (depth-aware for nested <think>)
+        if start_think != -1 and open_m is not None and (first_tc == -1 or start_think < first_tc):
+            depth = 1
+            pos = open_m.end()
+            close_end = -1
+            while depth > 0:
+                nxt_open = _THINK_OPEN_RE.search(cur, pos)
+                nxt_close = _THINK_CLOSE_RE.search(cur, pos)
+                if nxt_close is None:
+                    close_end = -1
+                    break
+                if nxt_open is not None and nxt_open.start() < nxt_close.start():
+                    depth += 1
+                    pos = nxt_open.end()
+                else:
+                    depth -= 1
+                    pos = nxt_close.end()
+                    if depth == 0:
+                        close_end = nxt_close.end()
+            if close_end != -1:
+                cur = cur[:start_think] + cur[close_end:]
+                continue
+            # Unclosed <think>: only truncate when at start or when a tool-call marker exists after it
+            if start_think == 0 or cur[:start_think].strip() == "" or _TOOL_START_MARKERS_RE.search(cur, open_m.end()) is not None:
+                return cur[:start_think].strip()
+            break
+
+        # 2. Orphan leading `... </think> <tool_call>...` (model omitted opening <think>)
+        if end_think != -1 and (first_tc == -1 or end_think < first_tc):
+            search_end = first_tc if first_tc != -1 else len(cur)
+            last_close = None
+            for m in _THINK_CLOSE_RE.finditer(cur, 0, search_end):
+                last_close = m
+            if last_close is not None:
+                cur = cur[last_close.end():]
+                continue
+
+        break
+
+    return cur.strip()
 
 
 def _extract_inline_tool_calls(
@@ -869,6 +1120,8 @@ def _extract_inline_tool_calls(
     known_tools: dict[str, dict[str, Any]],
     allow_fuzzy: bool,
     source_tag: str,
+    *,
+    extract_bare_json: bool = False,
 ) -> tuple[list[dict[str, Any]], str, list[str]]:
     """Extract leaked tool calls from `content` or `reasoning` / `reasoning_content`."""
     if not isinstance(text, str) or not text.strip():
@@ -878,8 +1131,8 @@ def _extract_inline_tool_calls(
     rules: list[str] = []
     cleaned = text
 
-    # Strict `</think>` one-way firewall on `content` so thoughts are never parsed as tool calls
-    if source_tag == "content" and ("<think>" in cleaned.lower() or "</think>" in cleaned.lower()):
+    # Strict `</think>` one-way firewall on content AND reasoning fields (including <think > / </think >)
+    if _THINK_OPEN_RE.search(cleaned) or _THINK_CLOSE_RE.search(cleaned):
         cleaned = _apply_think_firewall(cleaned)
         if not cleaned:
             return [], text, []
@@ -890,10 +1143,12 @@ def _extract_inline_tool_calls(
         cleaned = _PHI_TOOL_TOKEN_RE.sub("", cleaned).strip()
 
     # 1. <tool_call>...</tool_call> tags (Qwen / Hermes / prompt-tools fallback)
-    tag_matches = list(_TOOL_CALL_TAG_RE.finditer(cleaned))
+    tag_matches = list(_TOOL_CALL_TAG_RE.finditer(cleaned)) if "</tool_call>" in cleaned.lower() else []
     if tag_matches:
+        matched_spans: list[tuple[int, int]] = []
         for m in tag_matches:
             block = m.group(1)
+            before_len = len(extracted)
             multi = _extract_multiple_json_calls(
                 block, known_tools, allow_fuzzy, allow_bare_args_infer=True
             )
@@ -910,8 +1165,12 @@ def _extract_inline_tool_calls(
                     extracted.extend(
                         _extract_xml_nested_tool_call(block, known_tools, allow_fuzzy)
                     )
+            if len(extracted) > before_len:
+                matched_spans.append(m.span())
         if extracted:
-            cleaned = _TOOL_CALL_TAG_RE.sub("", cleaned).strip()
+            for start, end in reversed(matched_spans):
+                cleaned = cleaned[:start] + cleaned[end:]
+            cleaned = cleaned.strip()
             rules.append(f"resp_extract_xml_tool_call_{source_tag}")
             return extracted, cleaned, rules
 
@@ -938,8 +1197,9 @@ def _extract_inline_tool_calls(
             rules.append(f"resp_extract_mistral_args_call_{source_tag}")
             return args_calls, remaining, rules
 
-    # 2c. Gemma 4 native `call:func{...}` leaks (ollama/ollama#20578)
-    if "call:" in cleaned:
+    # 2c. Gemma 4 native `call:func{...}` / `<|call|>func{...}` leaks (ollama/ollama#20578)
+    low_cleaned = cleaned.lower()
+    if "call:" in low_cleaned or "<|call" in low_cleaned:
         g4_calls, remaining = _extract_gemma4_call_syntax(cleaned, known_tools, allow_fuzzy)
         if g4_calls:
             rules.append(f"resp_extract_gemma4_call_{source_tag}")
@@ -947,15 +1207,16 @@ def _extract_inline_tool_calls(
 
     # 3. Fenced ```...``` blocks (```json, ```tool_call, ```tool, plain ```) containing tool calls
     matched_spans: list[tuple[int, int]] = []
+    allow_fence_infer = (source_tag == "content")
     for m in _CODE_BLOCK_RE.finditer(cleaned):
         block = m.group(1)
         block_calls = _extract_multiple_json_calls(
-            block, known_tools, allow_fuzzy, allow_bare_args_infer=True
+            block, known_tools, allow_fuzzy, allow_bare_args_infer=allow_fence_infer
         )
         if not block_calls:
             parsed, _ = repair_json_object(block)
             block_calls = _extract_candidate_dict_as_calls(
-                parsed, known_tools, allow_fuzzy, allow_bare_args_infer=True
+                parsed, known_tools, allow_fuzzy, allow_bare_args_infer=allow_fence_infer
             )
         if block_calls:
             extracted.extend(block_calls)
@@ -971,10 +1232,13 @@ def _extract_inline_tool_calls(
         rules.append(f"resp_extract_fenced_tool_call_{source_tag}")
         return extracted, cleaned, rules
 
-    # 4. One or more bare JSON objects / JSON array in content matching declared tool names
-    if ("{" in cleaned or "[" in cleaned) and known_tools:
-        multi = _extract_multiple_json_calls(
-            cleaned, known_tools, allow_fuzzy, allow_bare_args_infer=has_phi_token
+    # 4. One or more bare JSON objects / JSON array in content matching declared tool names (opt-in or Phi token)
+    if (extract_bare_json or has_phi_token) and ("{" in cleaned or "[" in cleaned) and known_tools:
+        multi, multi_spans = _extract_multiple_json_calls_with_spans(
+            cleaned,
+            known_tools,
+            allow_fuzzy,
+            allow_bare_args_infer=(has_phi_token and source_tag == "content"),
         )
         if multi:
             rule_name = (
@@ -983,11 +1247,24 @@ def _extract_inline_tool_calls(
                 else f"resp_extract_bare_json_tool_call_{source_tag}"
             )
             rules.append(rule_name)
-            return multi, "", rules
+            # Preserve surrounding prose instead of discarding all non-JSON text
+            rem_parts: list[str] = []
+            cur = 0
+            for sp_s, sp_e in multi_spans:
+                if sp_s > cur:
+                    rem_parts.append(cleaned[cur:sp_s])
+                cur = max(cur, sp_e)
+            if cur < len(cleaned):
+                rem_parts.append(cleaned[cur:])
+            remaining_prose = "".join(rem_parts).strip()
+            return multi, remaining_prose, rules
 
         parsed, _ = repair_json_object(cleaned)
         calls = _extract_candidate_dict_as_calls(
-            parsed, known_tools, allow_fuzzy, allow_bare_args_infer=has_phi_token
+            parsed,
+            known_tools,
+            allow_fuzzy,
+            allow_bare_args_infer=(has_phi_token and source_tag == "content"),
         )
         if calls:
             rules.append(f"resp_extract_bare_json_tool_call_{source_tag}")
@@ -1001,8 +1278,9 @@ def repair_chat_response(
     tools: list[dict[str, Any]] | None,
     *,
     extract_inline: bool = True,
+    extract_bare_json: bool = False,
     coerce_types: bool = True,
-    fuzzy_tool_names: bool = True,
+    fuzzy_tool_names: bool = False,
 ) -> tuple[dict[str, Any], list[str], list[str]]:
     """Repair tool calls in an OpenAI ChatCompletion response body.
 
@@ -1038,7 +1316,7 @@ def repair_chat_response(
             raw_text = message.get(field)
             if isinstance(raw_text, str) and raw_text.strip():
                 found, remaining, extract_rules = _extract_inline_tool_calls(
-                    raw_text, known_tools, fuzzy_tool_names, tag
+                    raw_text, known_tools, fuzzy_tool_names, tag, extract_bare_json=extract_bare_json
                 )
                 if found:
                     tool_calls = found
@@ -1121,7 +1399,7 @@ def repair_chat_response(
             parsed_args, coerce_rules = _coerce_arguments(parsed_args, fn_schema)
             rules.extend(coerce_rules)
 
-        fn["arguments"] = json.dumps(parsed_args, ensure_ascii=False)
+        fn["arguments"] = json.dumps(parsed_args, ensure_ascii=False, allow_nan=False)
 
         if fn_schema:
             validation_errors.extend(
@@ -1144,7 +1422,12 @@ def repair_chat_response(
             "Tool call was truncated due to max_tokens (finish_reason='length'); "
             "emit a shorter complete tool call or increase max_tokens."
         )
-    elif message.get("tool_calls") and choice.get("finish_reason") != "tool_calls":
+    elif (
+        message.get("tool_calls")
+        and orig_finish_reason != "length"
+        and choice.get("finish_reason") != "tool_calls"
+        and not any("could not be parsed as a JSON object" in e for e in validation_errors)
+    ):
         choice["finish_reason"] = "tool_calls"
         rules.append("resp_fix_finish_reason")
 

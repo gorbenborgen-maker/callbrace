@@ -9,7 +9,7 @@ COPY pyproject.toml README.md LICENSE ./
 COPY callbrace ./callbrace
 
 RUN pip install --no-cache-dir . && \
-    useradd --create-home --shell /bin/bash callbrace
+    useradd --system --uid 10001 --create-home --shell /usr/sbin/nologin callbrace
 
 USER callbrace
 

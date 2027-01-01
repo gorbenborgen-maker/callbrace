@@ -11,5 +11,13 @@ venv/
 .mypy_cache/
 .ruff_cache/
 bench_out/
+.env
+.env.*
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+callbrace.toml
 .DS_Store
 Thumbs.db

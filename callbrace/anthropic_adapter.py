@@ -22,6 +22,31 @@ import json
 import re
 import uuid
 from typing import Any, Iterator
+from urllib.parse import urlparse
+
+_ALLOWED_IMAGE_MIMES = frozenset({
+    "image/jpeg",
+    "image/png",
+    "image/gif",
+    "image/webp",
+})
+
+
+def _sanitize_image_url(url: str) -> str:
+    """Allow only safe http(s) or allowlisted image data URIs."""
+    raw = url.strip()
+    if not raw:
+        return ""
+    lower = raw.lower()
+    if lower.startswith("data:"):
+        mime = lower[5:].split(";", 1)[0].split(",", 1)[0].strip()
+        if mime in _ALLOWED_IMAGE_MIMES:
+            return raw
+        return ""
+    parsed = urlparse(raw)
+    if parsed.scheme.lower() in ("http", "https") and parsed.netloc:
+        return raw
+    return ""
 
 _BILLING_HEADER_RE = re.compile(r"(?im)^[ \t]*x-anthropic-billing-header\s*:[^\n]*\n?")
 _SERVER_TOOL_PREFIXES = (
@@ -34,11 +59,27 @@ _SERVER_TOOL_PREFIXES = (
 )
 
 
-def _strip_cache_control(obj: Any) -> Any:
+_ANTHROPIC_BETA_FIELDS = frozenset({
+    "context_management",
+    "compaction",
+    "container",
+    "betas",
+    "anthropic_beta",
+    "mcp_servers",
+})
+
+
+def _strip_cache_control(obj: Any, _depth: int = 0) -> Any:
+    if _depth >= 32:
+        return obj
     if isinstance(obj, dict):
-        return {k: _strip_cache_control(v) for k, v in obj.items() if k != "cache_control"}
+        return {
+            k: _strip_cache_control(v, _depth + 1)
+            for k, v in obj.items()
+            if k not in ("cache_control", "defer_loading")
+        }
     if isinstance(obj, list):
-        return [_strip_cache_control(i) for i in obj]
+        return [_strip_cache_control(i, _depth + 1) for i in obj]
     return obj
 
 
@@ -62,6 +103,9 @@ def _extract_system_text(system: Any) -> tuple[str, bool]:
 
 
 def _is_anthropic_server_tool(t: dict[str, Any]) -> bool:
+    ttype = str(t.get("type") or "").strip().lower()
+    if any(ttype.startswith(p) for p in _SERVER_TOOL_PREFIXES):
+        return True
     if "input_schema" in t and isinstance(t.get("input_schema"), dict):
         return False
     return True
@@ -119,7 +163,8 @@ def anthropic_request_to_chat(body: dict[str, Any]) -> tuple[dict[str, Any], lis
         messages.append({"role": "system", "content": sys_text})
 
     rerolled_embedded_sys = False
-    for msg in body.get("messages") or []:
+    raw_msgs = body.get("messages")
+    for msg in (raw_msgs if isinstance(raw_msgs, list) else []):
         if not isinstance(msg, dict):
             continue
         role = str(msg.get("role") or "user")
@@ -174,6 +219,8 @@ def anthropic_request_to_chat(body: dict[str, Any]) -> tuple[dict[str, Any], lis
             messages.append(out_msg)
         else:
             user_text_parts: list[str] = []
+            user_content_parts: list[dict[str, Any]] = []
+            has_multimodal = False
             for blk in content:
                 if not isinstance(blk, dict):
                     continue
@@ -182,11 +229,43 @@ def anthropic_request_to_chat(body: dict[str, Any]) -> tuple[dict[str, Any], lis
                     tool_use_id = str(blk.get("tool_use_id") or "")
                     res_content = blk.get("content", "")
                     if isinstance(res_content, list):
-                        res_str = "\n".join(
-                            str(p.get("text", ""))
-                            for p in res_content
-                            if isinstance(p, dict) and p.get("type") == "text"
-                        )
+                        tr_texts: list[str] = []
+                        for p in res_content:
+                            if not isinstance(p, dict):
+                                continue
+                            ptype = p.get("type")
+                            if ptype == "text":
+                                tr_texts.append(str(p.get("text", "")))
+                            elif ptype == "image" and isinstance(p.get("source"), dict):
+                                src = p["source"]
+                                if src.get("type") == "base64" and src.get("data"):
+                                    raw_mt = str(src.get("media_type") or "image/png").split(";", 1)[0].strip().lower()
+                                    if raw_mt in _ALLOWED_IMAGE_MIMES:
+                                        user_content_parts.append(
+                                            {
+                                                "type": "image_url",
+                                                "image_url": {"url": f"data:{raw_mt};base64,{src['data']}"},
+                                            }
+                                        )
+                                        has_multimodal = True
+                                        tr_texts.append(f"[image attached: {raw_mt}]")
+                                elif src.get("type") == "url" and src.get("url"):
+                                    safe_u = _sanitize_image_url(str(src["url"]))
+                                    if safe_u:
+                                        user_content_parts.append(
+                                            {
+                                                "type": "image_url",
+                                                "image_url": {"url": safe_u},
+                                            }
+                                        )
+                                        has_multimodal = True
+                                        tr_texts.append(f"[image attached: {safe_u}]")
+                            elif ptype == "tool_reference":
+                                tname = p.get("tool_name") or p.get("name") or ""
+                                if tname:
+                                    tr_texts.append(f"[tool_reference: {tname}]")
+                                rules.append("anthropic_strip_tool_reference")
+                        res_str = "\n".join(tr_texts)
                     elif isinstance(res_content, str):
                         res_str = res_content
                     else:
@@ -202,7 +281,32 @@ def anthropic_request_to_chat(body: dict[str, Any]) -> tuple[dict[str, Any], lis
                     )
                 elif btype == "text" and isinstance(blk.get("text"), str):
                     user_text_parts.append(blk["text"])
-            if user_text_parts:
+                    user_content_parts.append({"type": "text", "text": blk["text"]})
+                elif btype == "image" and isinstance(blk.get("source"), dict):
+                    src = blk["source"]
+                    if src.get("type") == "base64" and src.get("data"):
+                        raw_mt = str(src.get("media_type") or "image/png").split(";", 1)[0].strip().lower()
+                        if raw_mt in _ALLOWED_IMAGE_MIMES:
+                            user_content_parts.append(
+                                {
+                                    "type": "image_url",
+                                    "image_url": {"url": f"data:{raw_mt};base64,{src['data']}"},
+                                }
+                            )
+                            has_multimodal = True
+                    elif src.get("type") == "url" and src.get("url"):
+                        safe_u = _sanitize_image_url(str(src["url"]))
+                        if safe_u:
+                            user_content_parts.append(
+                                {
+                                    "type": "image_url",
+                                    "image_url": {"url": safe_u},
+                                }
+                            )
+                            has_multimodal = True
+            if has_multimodal and user_content_parts:
+                messages.append({"role": "user", "content": user_content_parts})
+            elif user_text_parts:
                 messages.append({"role": "user", "content": "\n".join(user_text_parts)})
 
     if rerolled_embedded_sys:
@@ -236,6 +340,9 @@ def anthropic_request_to_chat(body: dict[str, Any]) -> tuple[dict[str, Any], lis
         chat_payload["tool_choice"] = tc
     if isinstance(raw_tc, dict) and raw_tc.get("disable_parallel_tool_use") is True:
         chat_payload["parallel_tool_calls"] = False
+
+    if any(k in body for k in _ANTHROPIC_BETA_FIELDS):
+        rules.append("anthropic_strip_beta_compaction")
 
     return chat_payload, list(dict.fromkeys(rules))
 
@@ -275,6 +382,9 @@ def chat_response_to_anthropic(
         if not isinstance(tc, dict):
             continue
         fn = tc.get("function") if isinstance(tc.get("function"), dict) else {}
+        tc_name = str(fn.get("name") or "").strip()
+        if not tc_name:
+            continue
         raw_args = fn.get("arguments", "{}")
         if isinstance(raw_args, dict):
             inp_obj = raw_args
@@ -288,7 +398,7 @@ def chat_response_to_anthropic(
             {
                 "type": "tool_use",
                 "id": str(tc.get("id") or f"toolu_{uuid.uuid4().hex[:12]}"),
-                "name": str(fn.get("name") or ""),
+                "name": tc_name,
                 "input": inp_obj,
             }
         )
@@ -296,32 +406,40 @@ def chat_response_to_anthropic(
     if not content_blocks:
         content_blocks.append({"type": "text", "text": ""})
 
-    if tool_calls or finish_reason == "tool_calls":
-        stop_reason = "tool_use"
-    elif finish_reason == "length":
+    if finish_reason == "length":
         stop_reason = "max_tokens"
+    elif any(b.get("type") == "tool_use" for b in content_blocks):
+        stop_reason = "tool_use"
     else:
         stop_reason = "end_turn"
 
+    def _safe_int(val: Any) -> int:
+        if val is None or isinstance(val, bool):
+            return 0
+        try:
+            return max(0, int(val))
+        except (TypeError, ValueError):
+            return 0
+
     usage_in = chat_resp.get("usage") if isinstance(chat_resp.get("usage"), dict) else {}
-    raw_in_tok = int(usage_in.get("prompt_tokens") or 0)
-    out_tok = int(usage_in.get("completion_tokens") or 0)
+    raw_in_tok = _safe_int(usage_in.get("prompt_tokens"))
+    out_tok = _safe_int(usage_in.get("completion_tokens"))
     prompt_details = (
         usage_in.get("prompt_tokens_details")
         if isinstance(usage_in.get("prompt_tokens_details"), dict)
         else {}
     )
-    openai_cached_tok = int(prompt_details.get("cached_tokens") or 0)
-    anthropic_cached_tok = int(usage_in.get("cache_read_input_tokens") or 0)
+    openai_cached_tok = _safe_int(prompt_details.get("cached_tokens"))
+    anthropic_cached_tok = _safe_int(usage_in.get("cache_read_input_tokens"))
     cached_tok = openai_cached_tok or anthropic_cached_tok
-    cache_create_tok = int(usage_in.get("cache_creation_input_tokens") or 0)
+    cache_create_tok = _safe_int(usage_in.get("cache_creation_input_tokens"))
 
     # Normalize LM Studio / OpenAI prompt_tokens (which include cached_tokens) to Anthropic's
     # non-cached `input_tokens` so Claude Code doesn't double-count (lmstudio#2569).
     # Only subtract when cached tokens came from OpenAI prompt_tokens_details.cached_tokens,
     # not when the backend already emitted separate Anthropic cache_read_input_tokens.
-    if openai_cached_tok > 0 and raw_in_tok >= openai_cached_tok:
-        in_tok = raw_in_tok - openai_cached_tok
+    if openai_cached_tok > 0:
+        in_tok = max(0, raw_in_tok - openai_cached_tok)
     else:
         in_tok = raw_in_tok
 

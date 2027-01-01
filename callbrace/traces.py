@@ -10,6 +10,7 @@ import time
 from collections import deque
 from dataclasses import asdict, dataclass, field
 from typing import Any
+from urllib.parse import urlparse
 
 from rich.console import Console
 from rich.panel import Panel
@@ -18,17 +19,53 @@ from rich.text import Text
 from . import __version__
 
 _SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
-    (re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----"), "[REDACTED_PRIVATE_KEY]"),
-    (re.compile(r"Bearer\s+[A-Za-z0-9._\-]{8,}", re.IGNORECASE), "Bearer [REDACTED]"),
-    (re.compile(r"\bsk-[A-Za-z0-9_\-]{12,}\b"), "sk-[REDACTED]"),
+    (re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY(?: BLOCK)?-----(?:(?!-----BEGIN )[\s\S])*?-----END [A-Z ]*PRIVATE KEY(?: BLOCK)?-----"), "[REDACTED_PRIVATE_KEY]"),
+    (re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY(?: BLOCK)?-----[^\"'}\]]*"), "[REDACTED_PRIVATE_KEY]"),
+    (re.compile(r"Bearer\s+\S+", re.IGNORECASE), "Bearer [REDACTED]"),
+    (re.compile(r"(Authorization\s*:\s*(?:Token|ApiKey|Digest)\s+)\S+", re.IGNORECASE), r"\1[REDACTED]"),
+    (re.compile(r"Basic\s+[A-Za-z0-9+/_-]{4,}={0,2}", re.IGNORECASE), "Basic [REDACTED]"),
+    (re.compile(r"\bwhsec_[A-Za-z0-9]{16,}\b"), "whsec_[REDACTED]"),
+    (re.compile(r"\bAC[0-9a-f]{32}\b"), "AC[REDACTED]"),
+    (re.compile(r"\b(?:sk|rk_(?:live|test))(?:-|_|%2D)[A-Za-z0-9_\-]{8,}\b", re.IGNORECASE), "sk-[REDACTED]"),
+    (re.compile(r"\bSG\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\b"), "SG.[REDACTED]"),
+    (re.compile(r"\bnvapi-[A-Za-z0-9_\-]{12,}\b"), "nvapi-[REDACTED]"),
+    (re.compile(r"\bpplx-[A-Za-z0-9_\-]{12,}\b"), "pplx-[REDACTED]"),
+    (re.compile(r"\bxai-[A-Za-z0-9_\-]{12,}\b"), "xai-[REDACTED]"),
+    (re.compile(r"\bglpat-[A-Za-z0-9_\-]{12,}\b"), "glpat-[REDACTED]"),
+    (re.compile(r"\bpypi-[A-Za-z0-9_\-]{16,}\b"), "pypi-[REDACTED]"),
+    (re.compile(r"\bnpm_[A-Za-z0-9]{16,}\b"), "npm_[REDACTED]"),
     (re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b"), "github_pat_[REDACTED]"),
     (re.compile(r"\bgh[pousr]_[A-Za-z0-9]{16,}\b"), "gh_[REDACTED]"),
+    (re.compile(r"\bhf_[A-Za-z0-9]{16,}\b"), "hf_[REDACTED]"),
+    (re.compile(r"\bgsk_[A-Za-z0-9]{16,}\b"), "gsk_[REDACTED]"),
+    (re.compile(r"\br8_[A-Za-z0-9]{16,}\b"), "r8_[REDACTED]"),
     (re.compile(r"\bAIza[0-9A-Za-z\-_]{30,45}\b"), "AIza[REDACTED]"),
     (re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"), "AWS_[REDACTED]"),
     (re.compile(r"\bxox[baprs]-[A-Za-z0-9\-]{10,}\b"), "xox-[REDACTED]"),
     (re.compile(r"\beyJ[A-Za-z0-9_\-]{10,}\.eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\b"), "[REDACTED_JWT]"),
-    (re.compile(r"((?:postgres|postgresql|mysql|mongodb|mongodb\+srv|redis)://[^:/\s]+:)[^@\s]+(@)", re.IGNORECASE), r"\1[REDACTED]\2"),
-    (re.compile(r'("?(?:api[_-]?key|x-api-key|authorization|token|secret|password)"?\s*[:=]\s*"?)[^"\s,}]+', re.IGNORECASE), r"\1[REDACTED]"),
+    (re.compile(r"((?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|rediss?|amqps?|https?|ftps?|ssh|smtps?|ldaps?)://[^:/\s]*:)[^\s/]+(@[^/@\s]+)", re.IGNORECASE), r"\1[REDACTED]\2"),
+    (re.compile(r"((?:set-)?cookie\s*:\s*)[^\r\n\"'\}\]]+", re.IGNORECASE), r"\1[REDACTED]"),
+    (
+        re.compile(
+            r'([?&](?:api[_-]?key|key|token|secret|password)=)[^&\s"\']+',
+            re.IGNORECASE,
+        ),
+        r"\1[REDACTED]",
+    ),
+    (
+        re.compile(
+            r'((?:^|[\s"\'{\[,;?&])(?:\\")?["\']?[A-Za-z0-9_.-]{0,48}(?:api[_-]?key|secret[_-]?key|access[_-]?key|private[_-]?key|x-api-key|authorization|token|secret|password)(?:\\")?["\']?\s*[:=]\s*(?:\\")?["\'])[^"\'\\\r\n]{1,8192}',
+            re.IGNORECASE,
+        ),
+        r"\1[REDACTED]",
+    ),
+    (
+        re.compile(
+            r'((?:^|[\s"\'{\[,;?&])(?:\\")?["\']?[A-Za-z0-9_.-]{0,48}(?:api[_-]?key|secret[_-]?key|access[_-]?key|private[_-]?key|x-api-key|authorization|token|secret|password)(?:\\")?["\']?\s*[:=]\s*(?:\\")?["\']?)[^"\'\\\s,}&]+',
+            re.IGNORECASE,
+        ),
+        r"\1[REDACTED]",
+    ),
 )
 
 
@@ -42,15 +79,19 @@ def redact_secrets(text: str) -> str:
 
 def estimate_prompt_tokens(payload: dict[str, Any]) -> int:
     """Rough ~4 chars/token estimate for incoming messages + tools when upstream omits `usage`."""
+    if not isinstance(payload, dict):
+        return 0
+    subset = {
+        k: payload[k]
+        for k in ("messages", "tools", "response_format", "system", "instructions", "input")
+        if payload.get(k) is not None
+    }
+    if not subset:
+        return 0
     try:
-        subset = {
-            "messages": payload.get("messages"),
-            "tools": payload.get("tools"),
-            "response_format": payload.get("response_format"),
-        }
         raw = json.dumps(subset, ensure_ascii=False)
         return max(1, len(raw) // 4)
-    except Exception:
+    except (TypeError, ValueError):
         return 0
 
 
@@ -60,17 +101,23 @@ def detect_context_warning(
     configured_limit: int = 0,
 ) -> tuple[int | None, str | None]:
     """Check whether prompt_tokens approaches the likely local context window limit."""
-    if not prompt_tokens or prompt_tokens <= 0:
+    if not prompt_tokens or isinstance(prompt_tokens, bool) or prompt_tokens <= 0:
         return None, None
 
-    is_ollama = ":11434" in (upstream_url or "")
-    limit: int | None = configured_limit if configured_limit > 0 else None
+    is_ollama = False
+    if upstream_url:
+        try:
+            is_ollama = urlparse(upstream_url).port == 11434
+        except ValueError:
+            is_ollama = False
+    limit: int | None = configured_limit if (isinstance(configured_limit, int) and not isinstance(configured_limit, bool) and configured_limit > 0) else None
 
     if limit is None and is_ollama:
         raw_env = os.environ.get("OLLAMA_CONTEXT_LENGTH", "").strip()
         if raw_env:
             try:
-                limit = int(raw_env)
+                parsed_limit = int(raw_env)
+                limit = parsed_limit if parsed_limit > 0 else 4096
             except ValueError:
                 limit = 4096
         else:
@@ -127,6 +174,13 @@ class TraceEntry:
         d = asdict(self)
         d["raw_preview"] = redact_secrets(self.raw_preview)
         d["repaired_preview"] = redact_secrets(self.repaired_preview)
+        d["validation_errors"] = [redact_secrets(e) for e in self.validation_errors]
+        if self.context_warning:
+            d["context_warning"] = redact_secrets(self.context_warning)
+        if self.prefix_cache_diff:
+            d["prefix_cache_diff"] = redact_secrets(self.prefix_cache_diff)
+        if self.loop_warning:
+            d["loop_warning"] = redact_secrets(self.loop_warning)
         return d
 
     def to_sanitized_export(self) -> dict[str, Any]:
@@ -147,10 +201,10 @@ class TraceEntry:
             "completion_tokens": self.completion_tokens,
             "prompt_tokens_estimated": self.prompt_tokens_estimated,
             "context_limit": self.context_limit,
-            "context_warning": self.context_warning,
+            "context_warning": redact_secrets(self.context_warning) if self.context_warning else None,
             "prefix_cache_status": self.prefix_cache_status,
-            "prefix_cache_diff": self.prefix_cache_diff,
-            "loop_warning": self.loop_warning,
+            "prefix_cache_diff": redact_secrets(self.prefix_cache_diff) if self.prefix_cache_diff else None,
+            "loop_warning": redact_secrets(self.loop_warning) if self.loop_warning else None,
             "rules": list(self.rules),
             "retried": self.retried,
             "retry_succeeded": self.retry_succeeded,
@@ -166,26 +220,26 @@ def summarize_message_preview(resp_json: dict[str, Any] | None, *, max_len: int 
         return ""
     choices = resp_json.get("choices")
     if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
-        return json.dumps(resp_json, ensure_ascii=False)[:max_len]
+        return redact_secrets(json.dumps(resp_json, ensure_ascii=False))[:max_len]
     msg = choices[0].get("message")
     if not isinstance(msg, dict):
-        return json.dumps(choices[0], ensure_ascii=False)[:max_len]
+        return redact_secrets(json.dumps(choices[0], ensure_ascii=False))[:max_len]
 
     compact: dict[str, Any] = {}
     if msg.get("content"):
-        compact["content"] = str(msg["content"])[:800]
+        compact["content"] = redact_secrets(str(msg["content"]))[:800]
     if msg.get("reasoning_content"):
-        compact["reasoning_content"] = str(msg["reasoning_content"])[:400]
+        compact["reasoning_content"] = redact_secrets(str(msg["reasoning_content"]))[:400]
     elif msg.get("reasoning"):
-        compact["reasoning"] = str(msg["reasoning"])[:400]
+        compact["reasoning"] = redact_secrets(str(msg["reasoning"]))[:400]
     if msg.get("tool_calls"):
         compact["tool_calls"] = msg["tool_calls"]
     if choices[0].get("finish_reason"):
         compact["finish_reason"] = choices[0]["finish_reason"]
     try:
-        return json.dumps(compact, ensure_ascii=False, indent=2)[:max_len]
-    except Exception:
-        return str(compact)[:max_len]
+        return redact_secrets(json.dumps(compact, ensure_ascii=False, indent=2))[:max_len]
+    except (TypeError, ValueError):
+        return redact_secrets(str(compact))[:max_len]
 
 
 class TraceStore:
@@ -280,20 +334,20 @@ def build_trace_entry(
         has_tools=has_tools,
         stream=stream,
         outcome=outcome,
-        rules=list(rules),
+        rules=list(rules)[:64],
         retried=retried,
         retry_succeeded=retry_succeeded,
-        validation_errors=list(validation_errors or []),
-        raw_preview=raw_preview[:1400],
-        repaired_preview=repaired_preview[:1400],
+        validation_errors=[redact_secrets(str(e))[:500] for e in (validation_errors or [])[:20]],
+        raw_preview=redact_secrets(raw_preview)[:1400],
+        repaired_preview=redact_secrets(repaired_preview)[:1400],
         prompt_tokens=prompt_tokens,
         completion_tokens=completion_tokens,
         prompt_tokens_estimated=prompt_tokens_estimated,
         context_limit=context_limit,
-        context_warning=context_warning,
+        context_warning=redact_secrets(context_warning)[:500] if context_warning else None,
         prefix_cache_status=prefix_cache_status,
-        prefix_cache_diff=prefix_cache_diff,
-        loop_warning=loop_warning,
+        prefix_cache_diff=redact_secrets(prefix_cache_diff)[:500] if prefix_cache_diff else None,
+        loop_warning=redact_secrets(loop_warning)[:500] if loop_warning else None,
     )
 
 

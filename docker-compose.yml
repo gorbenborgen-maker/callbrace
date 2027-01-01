@@ -5,11 +5,13 @@
 
 services:
   callbrace:
-    image: ghcr.io/gorbenborgen-maker/callbrace:latest
+    image: ghcr.io/gorbenborgen-maker/callbrace:2.4.8
     build: .
     container_name: callbrace
     ports:
       - "127.0.0.1:8787:8787"
+    environment:
+      - CALLBRACE_ADMIN_TOKEN=${CALLBRACE_ADMIN_TOKEN:-}
     extra_hosts:
       - "host.docker.internal:host-gateway"
     command:
@@ -29,7 +31,7 @@ services:
     depends_on:
       - callbrace
     ports:
-      - "3000:8080"
+      - "127.0.0.1:3000:8080"
     environment:
       - OPENAI_API_BASE_URL=http://callbrace:8787/v1
       - OPENAI_API_KEY=callbrace

@@ -1,4 +1,4 @@
-# CallBrace v2.3 configuration (multi-backend router + per-model overrides + fallback chains)
+# CallBrace v2.4 configuration (multi-backend router + per-model overrides + fallback chains)
 # Start with: callbrace serve --config callbrace.toml --trace
 # Changes to this file are hot-reloaded automatically while CallBrace is running.
 
@@ -12,6 +12,9 @@ num_ctx = 0                           # set >0 (e.g. 32768) to auto-inject Ollam
 # fallback = ["llamacpp/qwen3-14b"]   # ordered failover targets on 5xx / timeout / OOM
 trace = false
 trace_history_size = 100
+# control_plane_token = "replace-with-strong-token"  # required when binding to 0.0.0.0 / ::
+# allowed_hosts = []                                 # optional Host allowlist for reverse proxies
+# max_request_body_bytes = 16777216                  # 16 MiB cap
 
 [repairs]
 max_retries = 1
@@ -21,13 +24,13 @@ repair_responses = true
 repair_structured_outputs = true
 extract_inline_calls = true
 coerce_types = true
-fuzzy_tool_names = true
+fuzzy_tool_names = false
 unstream_tools = true
-smart_stream = true
+smart_stream = false                  # opt-in live prose streaming with tool-call buffering
 compact_tools = false                 # set true to compress verbose MCP tool descriptions
 strip_strict_schema = true            # strip `strict: true` for LM Studio / Ollama / Qwen compatibility
 reasoning_cache = true                # re-inject stripped reasoning_content across tool-call turns
-loop_guard_max = 3                    # stop identical consecutive tool-call loops (0 to disable)
+loop_guard_max = 5                    # stop identical consecutive tool-call loops (0 to disable)
 canonicalize_tools = true             # deterministic key sorting for KV prefix-cache stability
 max_tool_result_chars = 0             # set >0 (e.g. 16000) for KV-safe head+tail truncation of huge MCP results
 max_tools = 0                         # set >0 (e.g. 25) for BM25 dynamic tool pruning on huge MCP suites
@@ -54,3 +57,12 @@ prompt_tools = true
 [models."deepseek-r1*"]
 prompt_tools = true
 max_retries = 1
+
+# Optional Tool-Call Policy Firewall
+# [policy]
+# enabled = false
+# read_only = false
+# block_dangerous_args = false
+# wrap_tool_outputs = false
+# action = "block"   # "block" | "audit"
+# deny_tools = ["run_shell", "delete_*"]

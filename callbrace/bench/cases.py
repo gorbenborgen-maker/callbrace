@@ -25,7 +25,7 @@ class BenchCase:
     tools: list[dict[str, Any]]
     expected_tools: list[str]  # empty list means model MUST NOT call any tool
     required_args: dict[str, list[str]] = field(default_factory=dict)
-    arg_substrings: dict[str, dict[str, str]] = field(default_factory=dict)
+    arg_substrings: dict[str, dict[str, str | list[str]]] = field(default_factory=dict)
     stream: bool = False
 
 
@@ -208,7 +208,7 @@ DEPLOY_SERVICE = _fn(
 
 
 def get_bench_cases(suite: str = "core") -> list[BenchCase]:
-    """Return the full 30-case benchmark suite."""
+    """Return benchmark cases for `core` (30), `mcp-hard` (12), or `all` (42)."""
     cases: list[BenchCase] = [
         # --- 1. basic_agent (5) ---
         BenchCase(
@@ -628,13 +628,14 @@ def get_bench_cases(suite: str = "core") -> list[BenchCase]:
         BenchCase(
             case_id="select_02_parallel_two_reads",
             category="multi_tool_select",
-            description="Read two files in one turn (or at least read_file)",
+            description="Read two files in parallel in one turn",
             messages=[
                 {"role": "user", "content": "Read both `pyproject.toml` and `LICENSE` right now."},
             ],
             tools=[READ_FILE, WRITE_FILE, LIST_DIR],
-            expected_tools=["read_file"],
+            expected_tools=["read_file", "read_file"],
             required_args={"read_file": ["path"]},
+            arg_substrings={"read_file": {"path": ["pyproject.toml", "license"]}},
         ),
         BenchCase(
             case_id="select_03_strict_enum_priority",

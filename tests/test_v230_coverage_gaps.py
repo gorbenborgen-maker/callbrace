@@ -10,6 +10,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import os
 import tempfile
@@ -233,7 +235,7 @@ class TestProxyAndCLICoverage(unittest.IsolatedAsyncioTestCase):
         cfg = ProxyConfig(upstream_url="http://127.0.0.1:11434")
         app = create_app(cfg, transport=httpx.MockTransport(handler))
         async with app.router.lifespan_context(app), httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=app), base_url="http://test"
+            transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1"
         ) as client:
             rh = await client.get("/_callbrace/health")
             self.assertEqual(rh.status_code, 200)
@@ -292,7 +294,7 @@ class TestProxyAndCLICoverage(unittest.IsolatedAsyncioTestCase):
         cfg = ProxyConfig(upstream_url="http://127.0.0.1:11434", num_ctx=32768)
         app = create_app(cfg, transport=httpx.MockTransport(handler))
         async with app.router.lifespan_context(app), httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=app), base_url="http://test"
+            transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1"
         ) as client:
             r1 = await client.post(
                 "/v1/responses",
@@ -381,7 +383,7 @@ class TestProxyAndCLICoverage(unittest.IsolatedAsyncioTestCase):
         )
         app = create_app(cfg, transport=httpx.MockTransport(handler))
         async with app.router.lifespan_context(app), httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=app), base_url="http://test"
+            transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1"
         ) as client:
             r = await client.post(
                 "/v1/messages",
@@ -402,7 +404,8 @@ class TestProxyAndCLICoverage(unittest.IsolatedAsyncioTestCase):
     async def test_cli_init_config_main_and_check_mocked(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             out_file = os.path.join(td, "test_codex.toml")
-            cli_main(["init-config", "--preset", "codex", "--out", out_file, "--force"])
+            with contextlib.redirect_stdout(io.StringIO()):
+                cli_main(["init-config", "--preset", "codex", "--out", out_file, "--force"])
             self.assertTrue(os.path.exists(out_file))
 
         def check_handler(request: httpx.Request) -> httpx.Response:
@@ -415,5 +418,6 @@ class TestProxyAndCLICoverage(unittest.IsolatedAsyncioTestCase):
             return orig_async_client(*args, **kwargs)
 
         with patch("callbrace.cli.httpx.AsyncClient", side_effect=_fake_client):
-            rc_check = await _run_check("http://127.0.0.1:11434", api_key=None)
+            with contextlib.redirect_stdout(io.StringIO()):
+                rc_check = await _run_check("http://127.0.0.1:11434", api_key=None)
             self.assertEqual(rc_check, 0)

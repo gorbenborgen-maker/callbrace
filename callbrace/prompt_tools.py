@@ -3,8 +3,13 @@
 from __future__ import annotations
 
 import copy
+import html
 import json
 from typing import Any
+
+from .json_repair import repair_json_object
+from .json_repair import _reject_json_constant
+from .policy_firewall import neutralize_tool_tags
 
 _NO_TOOLS_MARKERS = (
     "does not support tools",
@@ -54,13 +59,23 @@ def parse_tool_choice(tool_choice: Any) -> tuple[str, str | None]:
 
     Returns one of: ("auto", None), ("none", None), ("required", None), ("function", "<name>").
     """
-    if tool_choice is None or tool_choice == "auto":
+    if tool_choice is None:
         return "auto", None
-    if tool_choice == "none":
-        return "none", None
-    if tool_choice == "required":
-        return "required", None
+    if isinstance(tool_choice, str):
+        low = tool_choice.strip().lower()
+        if low == "none":
+            return "none", None
+        if low in ("required", "any"):
+            return "required", None
+        return "auto", None
     if isinstance(tool_choice, dict):
+        ctype = str(tool_choice.get("type") or "").strip().lower()
+        if ctype == "none":
+            return "none", None
+        if ctype in ("required", "any"):
+            return "required", None
+        if ctype == "auto":
+            return "auto", None
         fn = tool_choice.get("function")
         if isinstance(fn, dict) and isinstance(fn.get("name"), str) and fn["name"].strip():
             return "function", fn["name"].strip()
@@ -81,7 +96,7 @@ def _format_tool_catalog(tools: list[dict[str, Any]]) -> str:
                     "parameters": fn.get("parameters", {"type": "object", "properties": {}}),
                 }
             )
-    return json.dumps(compact, ensure_ascii=False, separators=(",", ":"))
+    return neutralize_tool_tags(json.dumps(compact, ensure_ascii=False, separators=(",", ":")))
 
 
 def _content_to_text(content: Any) -> str:
@@ -97,21 +112,35 @@ def _content_to_text(content: Any) -> str:
                 parts.append(item["text"])
             elif isinstance(item, str):
                 parts.append(item)
-        if parts:
-            return "\n".join(parts)
+        return "\n".join(parts)
     return str(content)
+
+
+def _has_multimodal_parts(content: Any) -> bool:
+    return isinstance(content, list) and any(
+        isinstance(p, dict) and p.get("type") not in ("text", None) for p in content
+    )
 
 
 def _merge_consecutive_roles(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Merge consecutive messages sharing the same role so strict Jinja templates
-    (e.g. Gemma 3 `Conversation roles must alternate user/assistant/...`) accept them."""
+    (e.g. Gemma 3 `Conversation roles must alternate user/assistant/...`) accept them,
+    while preserving multimodal `image_url` content arrays."""
     merged: list[dict[str, Any]] = []
     for msg in messages:
         role = msg.get("role")
-        content = _content_to_text(msg.get("content"))
+        raw_content = msg.get("content")
+        is_mm = _has_multimodal_parts(raw_content)
+        content: Any = raw_content if is_mm else _content_to_text(raw_content)
         if merged and merged[-1].get("role") == role:
-            prev = str(merged[-1].get("content") or "")
-            merged[-1]["content"] = f"{prev}\n\n{content}".strip() if prev else content
+            prev = merged[-1].get("content")
+            if isinstance(prev, list) or isinstance(content, list):
+                prev_parts = list(prev) if isinstance(prev, list) else ([{"type": "text", "text": str(prev)}] if prev else [])
+                curr_parts = list(content) if isinstance(content, list) else ([{"type": "text", "text": str(content)}] if content else [])
+                merged[-1]["content"] = prev_parts + curr_parts
+            else:
+                prev_s = str(prev or "")
+                merged[-1]["content"] = f"{prev_s}\n\n{content}".strip() if prev_s else content
         else:
             merged.append({"role": role, "content": content})
     return merged
@@ -139,9 +168,10 @@ def convert_payload_to_prompt_tools(payload: dict[str, Any]) -> dict[str, Any]:
             "in this turn using <tool_call>...</tool_call>. Do NOT answer with plain text alone."
         )
     elif choice_mode == "function" and required_fn:
+        fn_json = json.dumps(neutralize_tool_tags(str(required_fn)), ensure_ascii=False)
         choice_directive = (
-            f"\n6. MANDATORY (tool_choice={required_fn}): You MUST call the tool named \"{required_fn}\" "
-            f"in this turn using <tool_call>{{\"name\": \"{required_fn}\", \"arguments\": {{...}}}}</tool_call>. "
+            f"\n6. MANDATORY (tool_choice={fn_json}): You MUST call the tool named {fn_json} "
+            f"in this turn using <tool_call>{{\"name\": {fn_json}, \"arguments\": {{...}}}}</tool_call>. "
             "Do NOT call any other tool and do NOT answer with plain text alone."
         )
 
@@ -163,7 +193,7 @@ def convert_payload_to_prompt_tools(payload: dict[str, Any]) -> dict[str, Any]:
     )
 
     # Flatten any historical tool_calls / role="tool" messages so non-tool templates accept them
-    raw_messages = out.get("messages") or []
+    raw_messages = out.get("messages") if isinstance(out.get("messages"), list) else []
     flattened: list[dict[str, Any]] = []
     has_system = False
 
@@ -171,46 +201,89 @@ def convert_payload_to_prompt_tools(payload: dict[str, Any]) -> dict[str, Any]:
         if not isinstance(msg, dict):
             continue
         role = msg.get("role")
-        if role == "system":
-            has_system = True
+        if role in ("system", "developer"):
             existing = _content_to_text(msg.get("content"))
-            flattened.append(
-                {
-                    "role": "system",
-                    "content": f"{existing}\n\n{tool_system_prompt}".strip(),
-                }
-            )
+            if not has_system and not flattened:
+                has_system = True
+                flattened.append(
+                    {
+                        "role": "system",
+                        "content": f"{existing}\n\n{tool_system_prompt}".strip(),
+                    }
+                )
+            else:
+                flattened.append({"role": "system", "content": existing})
         elif role == "assistant" and msg.get("tool_calls"):
             blocks = []
+            asst_prose = _content_to_text(msg.get("content")).strip()
+            if asst_prose:
+                blocks.append(neutralize_tool_tags(asst_prose))
             for tc in msg["tool_calls"]:
                 if isinstance(tc, dict) and isinstance(tc.get("function"), dict):
                     fn = tc["function"]
                     args_str = fn.get("arguments", "{}")
                     try:
                         args_obj = json.loads(args_str) if isinstance(args_str, str) else args_str
-                    except json.JSONDecodeError:
-                        args_obj = {}
-                    blocks.append(
-                        f"<tool_call>{json.dumps({'name': fn.get('name'), 'arguments': args_obj}, ensure_ascii=False)}</tool_call>"
+                    except (json.JSONDecodeError, ValueError, TypeError, RecursionError):
+                        repaired, _ = repair_json_object(args_str)
+                        args_obj = repaired if repaired is not None else {}
+                    safe_call_json = neutralize_tool_tags(
+                        json.dumps({"name": fn.get("name"), "arguments": args_obj}, ensure_ascii=False)
                     )
-            flattened.append({"role": "assistant", "content": "\n".join(blocks)})
+                    blocks.append(f"<tool_call>{safe_call_json}</tool_call>")
+            if blocks:
+                flattened.append({"role": "assistant", "content": "\n".join(blocks)})
         elif role == "tool":
             content = msg.get("content", "")
-            if not isinstance(content, str):
-                content = json.dumps(content, ensure_ascii=False)
             tool_name = msg.get("name")
-            header = f"<tool_result name=\"{tool_name}\">" if tool_name else "<tool_result>"
-            flattened.append(
-                {
-                    "role": "user",
-                    "content": (
-                        f"{header}\n{content}\n</tool_result>\n"
-                        "If this tool result already answers the user's request, reply in plain text now without calling the same tool again."
-                    ),
-                }
+            if tool_name:
+                safe_name = html.escape(str(tool_name), quote=True)
+                header = f'<tool_result name="{safe_name}">'
+            else:
+                header = "<tool_result>"
+            footer = (
+                "\n</tool_result>\n"
+                "If this tool result already answers the user's request, reply in plain text now without calling the same tool again."
             )
+            if _has_multimodal_parts(content):
+                parts: list[dict[str, Any]] = [{"type": "text", "text": header}]
+                for part in content:
+                    if isinstance(part, dict) and part.get("type") == "text" and isinstance(part.get("text"), str):
+                        p = dict(part)
+                        p["text"] = neutralize_tool_tags(p["text"])
+                        parts.append(p)
+                    elif isinstance(part, dict):
+                        parts.append(copy.deepcopy(part))
+                parts.append({"type": "text", "text": footer})
+                flattened.append({"role": "user", "content": parts})
+            else:
+                if not isinstance(content, str):
+                    content = json.dumps(content, ensure_ascii=False)
+                safe_content = neutralize_tool_tags(content)
+                flattened.append(
+                    {
+                        "role": "user",
+                        "content": f"{header}\n{safe_content}{footer}",
+                    }
+                )
         else:
-            cleaned_msg = {"role": role, "content": _content_to_text(msg.get("content"))}
+            raw_c = msg.get("content")
+            if _has_multimodal_parts(raw_c):
+                safe_parts: list[Any] = []
+                for part in raw_c:
+                    if isinstance(part, dict) and part.get("type") == "text" and isinstance(part.get("text"), str):
+                        p = dict(part)
+                        p["text"] = neutralize_tool_tags(p["text"])
+                        safe_parts.append(p)
+                    else:
+                        safe_parts.append(copy.deepcopy(part))
+                cleaned_content: Any = safe_parts
+            else:
+                cleaned_content = neutralize_tool_tags(_content_to_text(raw_c))
+            cleaned_msg = {
+                "role": role,
+                "content": cleaned_content,
+            }
             flattened.append(cleaned_msg)
 
     if not has_system:

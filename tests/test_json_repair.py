@@ -46,14 +46,11 @@ class TestJsonRepair(unittest.TestCase):
         self.assertEqual(parsed, {"path": "hello.py", "content": "x = 1\nprint(x)"})
         self.assertIn("args_escape_control_chars", rules)
 
-    def test_truncated_closing_braces(self) -> None:
+    def test_truncated_closing_braces(self):
         raw = '{"file_path": "a.py", "edits": [{"line": 3, "new_text": "ok"'
-        parsed, rules = repair_json_object(raw)
-        self.assertEqual(
-            parsed,
-            {"file_path": "a.py", "edits": [{"line": 3, "new_text": "ok"}]},
-        )
-        self.assertIn("args_close_truncated_json", rules)
+        obj, rules = repair_json_object(raw)
+        self.assertIsNone(obj)
+        self.assertNotIn("args_close_truncated_json", rules)
 
     def test_python_single_quotes_and_booleans(self) -> None:
         raw = "{'path': 'main.py', 'overwrite': True}"

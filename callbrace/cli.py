@@ -8,6 +8,7 @@ import logging
 import os
 import sys
 from pathlib import Path
+from typing import Any
 
 import httpx
 import uvicorn
@@ -19,11 +20,14 @@ from .bench.runner import run_benchmark_sync
 from .config import (
     EXAMPLE_CONFIG_TOML,
     ProxyConfig,
+    _validate_nonneg_finite,
+    _validate_positive_finite,
+    _validate_url,
     generate_detected_config_toml,
     generate_preset_config_toml,
     load_config_from_toml,
 )
-from .proxy import create_app
+from .proxy import create_app, ssrf_connect_guard
 
 _DEFAULT_DETECT_TARGETS: tuple[tuple[str, str], ...] = (
     ("ollama", "http://127.0.0.1:11434"),
@@ -35,13 +39,18 @@ _DEFAULT_DETECT_TARGETS: tuple[tuple[str, str], ...] = (
 
 async def _run_check(upstream: str, api_key: str | None) -> int:
     console = Console()
+    _validate_url(upstream, "CLI --upstream")
     cfg = ProxyConfig(upstream_url=upstream, api_key=api_key)
     headers = {"authorization": f"Bearer {api_key}"} if api_key else {}
 
     console.print(f"[bold]CallBrace Check v{__version__}[/bold] -> checking [cyan]{cfg.normalized_upstream}[/cyan]")
     try:
         async with httpx.AsyncClient(
-            base_url=cfg.normalized_upstream, timeout=15.0, headers=headers
+            base_url=cfg.normalized_upstream,
+            timeout=15.0,
+            headers=headers,
+            follow_redirects=False,
+            event_hooks={"request": [ssrf_connect_guard]},
         ) as client:
             resp = await client.get("/v1/models")
             if resp.status_code != 200:
@@ -65,7 +74,15 @@ async def _run_check(upstream: str, api_key: str | None) -> int:
 
 
 def _ollama_context_hint(urls: list[str]) -> str | None:
-    if not any(":11434" in u for u in urls):
+    from urllib.parse import urlparse as _urlparse
+
+    def _is_11434(u: str) -> bool:
+        try:
+            return _urlparse(u).port == 11434
+        except ValueError:
+            return False
+
+    if not any(_is_11434(u) for u in urls):
         return None
     raw = os.environ.get("OLLAMA_CONTEXT_LENGTH", "").strip()
     if not raw:
@@ -75,6 +92,11 @@ def _ollama_context_hint(urls: list[str]) -> str | None:
         )
     try:
         val = int(raw)
+        if val <= 0:
+            return (
+                f"Tip: OLLAMA_CONTEXT_LENGTH={val} is invalid (Ollama falls back to 4096); "
+                "32768 is recommended."
+            )
         if val < 16384:
             return f"Tip: OLLAMA_CONTEXT_LENGTH={val} is low for MCP coding agents; 32768 is recommended."
     except ValueError:
@@ -94,8 +116,11 @@ async def _probe_backend(
         "timeout": 3.0,
         "headers": headers,
     }
+    kwargs["follow_redirects"] = False
     if transport is not None:
         kwargs["transport"] = transport
+    else:
+        kwargs["event_hooks"] = {"request": [ssrf_connect_guard]}
     try:
         async with httpx.AsyncClient(**kwargs) as client:
             resp = await client.get("/v1/models")
@@ -143,15 +168,16 @@ async def _run_check_config(
     config_path: str,
     console: Console | None = None,
     transports: dict[str, httpx.AsyncBaseTransport] | None = None,
+    api_key_override: str | None = None,
 ) -> int:
     console = console or Console()
     cfg = load_config_from_toml(config_path)
     targets: list[tuple[str, str, str | None]] = []
     if cfg.backends:
         for name, b in cfg.backends.items():
-            targets.append((name, b.normalized_url, b.api_key or cfg.api_key))
+            targets.append((name, b.normalized_url, api_key_override or b.api_key or cfg.api_key))
     else:
-        targets.append(("default", cfg.normalized_upstream, cfg.api_key))
+        targets.append(("default", cfg.normalized_upstream, api_key_override or cfg.api_key))
 
     console.print(f"[bold]CallBrace Check v{__version__}[/bold] -> config [cyan]{config_path}[/cyan]")
     results = await asyncio.gather(
@@ -272,7 +298,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--loop-guard",
         type=int,
         default=None,
-        help="Stop identical consecutive tool-call loops after N attempts (default: 3; 0 to disable)",
+        help="Stop identical consecutive tool-call loops after N attempts (default: 5; 0 to disable)",
     )
     p_serve.add_argument(
         "--no-strip-strict",
@@ -287,6 +313,40 @@ def build_parser() -> argparse.ArgumentParser:
     p_serve.add_argument("--force-prompt-tools", action="store_true", help="Force compact <tool_call> prompt mode for all models")
     p_serve.add_argument("--trace", action="store_true", help="Print live Rich repair traces in the terminal")
     p_serve.add_argument("--api-key", default=None, help="Optional upstream Bearer API key")
+    p_serve.add_argument("--read-only", action="store_true", help="Policy Firewall: block mutating/destructive tool calls (bash, write, delete, etc.)")
+    p_serve.add_argument(
+        "--deny-tools",
+        action="append",
+        default=None,
+        help="Policy Firewall: glob pattern(s) of tool names to deny (repeatable or comma-separated)",
+    )
+    p_serve.add_argument(
+        "--allow-tools",
+        action="append",
+        default=None,
+        help="Policy Firewall: glob pattern(s) of tool names to allow (repeatable or comma-separated)",
+    )
+    p_serve.add_argument(
+        "--block-dangerous-args",
+        action="store_true",
+        help="Policy Firewall: block dangerous shell/SQL/path-traversal patterns inside tool arguments",
+    )
+    p_serve.add_argument(
+        "--policy-action",
+        choices=["block", "audit"],
+        default=None,
+        help="Policy Firewall action: block (strip & warn) or audit (log/header only)",
+    )
+    p_serve.add_argument(
+        "--wrap-tool-outputs",
+        action="store_true",
+        help="Policy Firewall: wrap role=tool outputs in <untrusted_tool_output> prompt-injection framing",
+    )
+    p_serve.add_argument(
+        "--admin-token",
+        default=None,
+        help="Optional Bearer token protecting /_callbrace/* control-plane endpoints (or CALLBRACE_ADMIN_TOKEN env)",
+    )
     p_serve.add_argument("--quiet", action="store_true", help="Suppress per-request repair logs")
 
     # bench
@@ -361,42 +421,75 @@ def _build_serve_config(args: argparse.Namespace) -> ProxyConfig:
     else:
         cfg = ProxyConfig()
 
+    cli_overrides: dict[str, Any] = {}
     if args.upstream is not None:
+        _validate_url(args.upstream, "CLI --upstream")
         cfg.upstream_url = args.upstream
+        cli_overrides["upstream_url"] = args.upstream
     if args.host is not None:
         cfg.host = args.host
     if args.port is not None:
+        if not (1 <= args.port <= 65535):
+            raise ValueError(f"Invalid --port={args.port}: must be in 1..65535")
         cfg.port = args.port
     if args.timeout is not None:
+        import math
+        if not math.isfinite(args.timeout) or args.timeout <= 0:
+            raise ValueError(f"Invalid --timeout={args.timeout}: must be a finite number > 0")
         cfg.timeout = args.timeout
+        cli_overrides["timeout"] = args.timeout
     if args.max_retries is not None:
+        if args.max_retries < 0:
+            raise ValueError(f"Invalid --max-retries={args.max_retries}: must be >= 0")
         cfg.max_retries = args.max_retries
+        cli_overrides["max_retries"] = args.max_retries
     if args.no_unstream_tools:
         cfg.unstream_tools = False
+        cli_overrides["unstream_tools"] = False
     if args.smart_stream:
         cfg.smart_stream = True
+        cli_overrides["smart_stream"] = True
     if args.compact_tools:
         cfg.compact_tools = True
+        cli_overrides["compact_tools"] = True
     if args.loop_guard is not None:
-        cfg.loop_guard_max = max(0, args.loop_guard)
+        if args.loop_guard < 0:
+            raise ValueError(f"Invalid CLI --loop-guard={args.loop_guard}: must be >= 0")
+        cfg.loop_guard_max = args.loop_guard
+        cli_overrides["loop_guard_max"] = cfg.loop_guard_max
     if args.no_strip_strict:
         cfg.strip_strict_schema = False
+        cli_overrides["strip_strict_schema"] = False
     if args.no_reasoning_cache:
         cfg.reasoning_cache = False
+        cli_overrides["reasoning_cache"] = False
     if args.force_prompt_tools:
         cfg.force_prompt_tools = True
+        cli_overrides["force_prompt_tools"] = True
     if args.trace:
         cfg.trace = True
+        cli_overrides["trace"] = True
     if args.api_key is not None:
         cfg.api_key = args.api_key
+        cli_overrides["api_key"] = args.api_key
     if args.num_ctx is not None:
-        cfg.num_ctx = max(0, args.num_ctx)
+        if args.num_ctx < 0:
+            raise ValueError(f"Invalid CLI --num-ctx={args.num_ctx}: must be >= 0")
+        cfg.num_ctx = args.num_ctx
+        cli_overrides["num_ctx"] = cfg.num_ctx
     if args.keep_alive is not None:
         cfg.keep_alive = args.keep_alive
+        cli_overrides["keep_alive"] = args.keep_alive
     if args.max_tool_result_chars is not None:
-        cfg.max_tool_result_chars = max(0, args.max_tool_result_chars)
+        if args.max_tool_result_chars < 0:
+            raise ValueError(f"Invalid CLI --max-tool-result-chars={args.max_tool_result_chars}: must be >= 0")
+        cfg.max_tool_result_chars = args.max_tool_result_chars
+        cli_overrides["max_tool_result_chars"] = cfg.max_tool_result_chars
     if args.max_tools is not None:
-        cfg.max_tools = max(0, args.max_tools)
+        if args.max_tools < 0:
+            raise ValueError(f"Invalid CLI --max-tools={args.max_tools}: must be >= 0")
+        cfg.max_tools = args.max_tools
+        cli_overrides["max_tools"] = cfg.max_tools
     if args.fallback:
         fbs: list[str] = []
         for entry in args.fallback:
@@ -405,12 +498,68 @@ def _build_serve_config(args: argparse.Namespace) -> ProxyConfig:
                     fbs.append(part.strip())
         if fbs:
             cfg.fallback = fbs
+            cli_overrides["fallback"] = list(fbs)
     if args.responses_db is not None:
         cfg.responses_db_path = args.responses_db
     if args.backend_profile is not None:
         cfg.backend_profile = args.backend_profile
+        cli_overrides["backend_profile"] = args.backend_profile
+    cli_deny_patterns: list[str] = []
+    cli_allow_patterns: list[str] = []
+    if getattr(args, "read_only", False):
+        cfg.policy.read_only = True
+    if getattr(args, "deny_tools", None):
+        for entry in args.deny_tools:
+            for part in str(entry).split(","):
+                if part.strip():
+                    cli_deny_patterns.append(part.strip())
+        if cli_deny_patterns:
+            cfg.policy.deny_tools = list(cfg.policy.deny_tools) + cli_deny_patterns
+    if getattr(args, "allow_tools", None):
+        for entry in args.allow_tools:
+            for part in str(entry).split(","):
+                if part.strip():
+                    cli_allow_patterns.append(part.strip())
+        if cli_allow_patterns:
+            cfg.policy.allow_tools = list(cfg.policy.allow_tools) + cli_allow_patterns
+    if getattr(args, "block_dangerous_args", False):
+        cfg.policy.block_dangerous_args = True
+    if getattr(args, "policy_action", None) is not None:
+        cfg.policy.action = args.policy_action
+    if getattr(args, "wrap_tool_outputs", False):
+        cfg.policy.wrap_tool_outputs = True
+    if getattr(args, "admin_token", None) is not None:
+        stripped_tok = str(args.admin_token).strip()
+        if not stripped_tok:
+            raise ValueError("Invalid --admin-token: token cannot be empty or whitespace")
+        cfg.control_plane_token = stripped_tok
+    elif not cfg.control_plane_token:
+        env_tok = os.environ.get("CALLBRACE_ADMIN_TOKEN", "").strip()
+        if env_tok:
+            cfg.control_plane_token = env_tok
+    cli_policy: dict[str, Any] = {}
+    if getattr(args, "read_only", False):
+        cli_policy["read_only"] = True
+    if cli_deny_patterns:
+        cli_policy["deny_tools"] = list(cli_deny_patterns)
+    if cli_allow_patterns:
+        cli_policy["allow_tools"] = list(cli_allow_patterns)
+    if getattr(args, "block_dangerous_args", False):
+        cli_policy["block_dangerous_args"] = True
+    if getattr(args, "policy_action", None) is not None:
+        cli_policy["action"] = args.policy_action
+    if getattr(args, "wrap_tool_outputs", False):
+        cli_policy["wrap_tool_outputs"] = True
+    if any(k in cli_policy for k in ("read_only", "deny_tools", "allow_tools", "block_dangerous_args", "wrap_tool_outputs")):
+        cfg.policy.enabled = True
+        cli_policy["enabled"] = True
+    if cli_policy:
+        cfg._cli_policy_overrides = cli_policy
     if args.quiet:
         cfg.log_repairs = False
+        cli_overrides["log_repairs"] = False
+    if cli_overrides:
+        cfg._cli_overrides = cli_overrides
     return cfg
 
 
@@ -423,7 +572,11 @@ def main(argv: list[str] | None = None) -> None:
             level=logging.WARNING if args.quiet else logging.INFO,
             format="%(asctime)s [%(name)s] %(message)s",
         )
-        cfg = _build_serve_config(args)
+        try:
+            cfg = _build_serve_config(args)
+        except (ValueError, FileNotFoundError, OSError) as exc:
+            Console(stderr=True).print(f"[red]Configuration error:[/red] {exc}")
+            sys.exit(2)
         app = create_app(cfg)
         console = Console()
         console.print(
@@ -439,11 +592,33 @@ def main(argv: list[str] | None = None) -> None:
         if cfg.config_path:
             console.print(f"Config hot-reload: [dim]watching {cfg.config_path}[/dim]")
         console.print(f"Web Inspector: [cyan]http://{cfg.host}:{cfg.port}/_callbrace/ui[/cyan]")
+        if cfg.policy.is_active:
+            mode = "READ-ONLY" if cfg.policy.read_only else "CUSTOM"
+            console.print(
+                f"Policy Guard:  [yellow]{mode}[/yellow] (action={cfg.policy.action}, "
+                f"wrap_outputs={cfg.policy.wrap_tool_outputs})"
+            )
+        if cfg.host.strip("[]") in ("0.0.0.0", "::", "0:0:0:0:0:0:0:0") and not cfg.control_plane_token:
+            console.print(
+                "[bold yellow]WARNING:[/bold yellow] Binding to all interfaces "
+                f"({cfg.host}) without --admin-token / CALLBRACE_ADMIN_TOKEN exposes /_callbrace/* on your network."
+            )
         console.print(f"Live stats:    [dim]http://{cfg.host}:{cfg.port}/_callbrace/stats[/dim]")
         uvicorn.run(app, host=cfg.host, port=cfg.port, log_level="warning" if args.quiet else "info")
         return
 
     if args.command == "bench":
+        try:
+            _validate_url(args.upstream, "CLI --upstream")
+            _validate_positive_finite(float(args.timeout), "CLI --timeout")
+            _validate_nonneg_finite(float(args.temperature), "CLI --temperature")
+            if args.max_tokens < 0:
+                raise ValueError(f"Invalid CLI --max-tokens={args.max_tokens}: must be >= 0")
+            if args.limit is not None and args.limit < 1:
+                raise ValueError(f"Invalid CLI --limit={args.limit}: must be >= 1")
+        except ValueError as exc:
+            Console(stderr=True).print(f"[red]Configuration error:[/red] {exc}")
+            sys.exit(2)
         run_benchmark_sync(
             upstream_url=args.upstream,
             models=args.models,
@@ -460,10 +635,14 @@ def main(argv: list[str] | None = None) -> None:
         return
 
     if args.command == "check":
-        if args.config:
-            code = asyncio.run(_run_check_config(args.config))
-        else:
-            code = asyncio.run(_run_check(args.upstream, args.api_key))
+        try:
+            if args.config:
+                code = asyncio.run(_run_check_config(args.config, api_key_override=args.api_key))
+            else:
+                code = asyncio.run(_run_check(args.upstream, args.api_key))
+        except (ValueError, FileNotFoundError, OSError) as exc:
+            Console(stderr=True).print(f"[red]Configuration error:[/red] {exc}")
+            sys.exit(2)
         sys.exit(code)
 
     if args.command == "init-config":

@@ -2,10 +2,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any
-
-if TYPE_CHECKING:
-    from .cases import BenchCase
+from typing import Any
 
 
 DEEP_MCP_DEPLOY: dict[str, Any] = {
@@ -119,7 +116,7 @@ RUN_CMD_SIMPLE: dict[str, Any] = {
 }
 
 
-def get_mcp_hard_cases(case_cls: type[BenchCase]) -> list[BenchCase]:
+def get_mcp_hard_cases(case_cls: type[Any]) -> list[Any]:
     """Return 12 hard real-world MCP & coding-agent cases across 4 categories."""
     return [
         # --- Category 1: client_content_parts (Continue / OpenCode wire formats) ---

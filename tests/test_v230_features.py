@@ -570,7 +570,7 @@ class TestV230ProxyEndToEnd(unittest.IsolatedAsyncioTestCase):
         app.state.clients["default"] = app.state.clients["ollama"]
         app.state.http = app.state.clients["ollama"]
 
-        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1") as client:
             # 1. Alias claude-haiku* -> qwen3:8b via native Ollama /api/chat with num_ctx=32768
             r1 = await client.post(
                 "/v1/chat/completions",
@@ -625,7 +625,7 @@ class TestV230ProxyEndToEnd(unittest.IsolatedAsyncioTestCase):
         app.state.clients = {"default": mock_cli}
         app.state.http = mock_cli
 
-        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1") as client:
             r1 = await client.post("/v1/responses", json={"model": "qwen3-coder", "input": "First question"})
             self.assertEqual(r1.status_code, 200)
             resp1_id = r1.json()["id"]
@@ -1026,7 +1026,7 @@ class TestV230AuditProxyEndToEnd(unittest.IsolatedAsyncioTestCase):
         app.state.clients["default"] = app.state.clients["ollama"]
         app.state.http = app.state.clients["ollama"]
 
-        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1") as client:
             # 1. Retry on Ollama must stay on /api/chat and preserve num_ctx=32768
             r1 = await client.post(
                 "/v1/chat/completions",
@@ -1077,7 +1077,7 @@ class TestV230AuditProxyEndToEnd(unittest.IsolatedAsyncioTestCase):
         app.state.clients = {"default": cli}
         app.state.http = cli
 
-        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1") as client:
             r = await client.post(
                 "/v1/chat/completions",
                 json={"model": "qwen3:8b", "messages": [{"role": "user", "content": "hi"}]},
@@ -1124,7 +1124,7 @@ class TestV230LiveRegressionFixes(unittest.IsolatedAsyncioTestCase):
 
         cfg = ProxyConfig(upstream_url="http://127.0.0.1:11434", num_ctx=32768)
         app = create_app(cfg, transport=httpx.MockTransport(handler))
-        async with app.router.lifespan_context(app), httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        async with app.router.lifespan_context(app), httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1") as client:
             payload = {
                 "model": "qwen2.5-coder:14b",
                 "max_tokens": 256,

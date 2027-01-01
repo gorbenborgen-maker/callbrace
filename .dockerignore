@@ -10,3 +10,11 @@ build
 *.egg-info
 docs
 tests
+.env
+.env.*
+*.db
+*.db-wal
+*.db-shm
+*.sqlite*
+*.toml
+!pyproject.toml

@@ -16,7 +16,14 @@ pip install callbrace
 callbrace serve --upstream http://127.0.0.1:11434 --port 8787 --smart-stream --trace
 ```
 
-## What's New in v2.3.0
+## What's New in v2.4.x (v2.4.8)
+
+- **Zero-Surprise Safe Defaults (v2.4.1–v2.4.2):** Removed truncated JSON auto-closing (`args_close_truncated_json`) so `max_tokens`-clipped arguments are never silently executed; preserved leading-zero strings (`"01234"`) in `coerce_types`; made `difflib` typo guessing (`fuzzy_tool_names = false`), bare-JSON extraction (`extract_bare_json = false`), and name-based `prompt_tools` (`auto_prompt_tools_by_name = false`) opt-in; raised `loop_guard_max` default to `5` with `tool_result` polling awareness; blocked mid-tool-chain model swaps (`fallback_on_tool_turns = false`); and preserved `strict: true` with `max_retries = 0` on `cloud` routes.
+- **Hardcore Audit Hardening (v2.4.3):** Fixed Gemma 4 `<|call|>` / `<|call>` extraction fast-path, blocked Policy Firewall bypasses via encoded `/v1/{path:path}` passthrough, added cross-origin browser CSRF protection on data-plane endpoints, honored `CALLBRACE_ADMIN_TOKEN` without `--config`, hardened SSRF checks (6to4, Teredo, NAT64 `64:ff9b::/96`, `0.0.0.0`/`::`, userinfo credentials, CLI `--upstream`), eliminated `smart_stream` post-`[DONE]` hang and added whitespace-loop abort + memory bounds, enforced full repair/policy/loop-guard on streaming fallbacks, preserved CLI overrides across hot-reload, fixed string-aware trailing-comma repair & `<think>` firewall across all tool syntaxes, preserved multimodal `role: "tool"` content, and added an inline Inspector UI "Set Token" control.
+- **Tool-Call Policy Firewall & Security Hardening (v2.4.0–v2.4.2):** Added `[policy]` (`--read-only`, `--deny-tools`, `--allow-tools`, `--block-dangerous-args`, `--wrap-tool-outputs`) across all `choices[]` and legacy `function_call`, SSRF validation covering IPv4-mapped IPv6/non-canonical IPv4/DNS resolution/`100.100.100.200`, `/v1/*` path-traversal rejection, strict loopback `Host` + CSRF + optional `--admin-token` protection on `/_callbrace/*`, redact-before-truncate trace scrubbing (including truncated PEM keys and JSON-escaped secrets), and atomic `0o600` SQLite permissions.
+- **Ollama VRAM & Context Monitor + Beta/PCRE Sanitization:** Live `/_callbrace/vram` panel in Web Inspector, Anthropic beta/compaction field stripping, and PCRE-to-POSIX regex translation for `llama.cpp` GBNF.
+
+### Also in v2.3.0
 
 - **Ollama Native `num_ctx` & `keep_alive` Bridge (`--num-ctx 32768 --keep-alive 15m`):** Transparently bridges Ollama requests to native `/api/chat` when `num_ctx`/`keep_alive` are set so Ollama never silently truncates context to 4K/8K on `/v1/chat/completions`, while stripping Ollama-only fields on cloud/non-Ollama routes.
 - **Stateful `/v1/responses` (`previous_response_id`) + Codex `namespace` & `custom` (`apply_patch`)** *(protocol-tested; live Codex CLI workspace verification in progress)*: Local LRU + optional SQLite `ResponseStore` chains multi-turn `previous_response_id` sessions (`GET`/`DELETE /v1/responses/{id}`), flattens Codex `type: "namespace"` MCP tool groups (`mcp__<server>__<tool>`), and translates `type: "custom"` (`apply_patch`) tools bidirectionally.
@@ -33,7 +40,7 @@ callbrace serve --upstream http://127.0.0.1:11434 --port 8787 --smart-stream --t
 - **`reasoning_content` Round-Trip Cache & `</think>` Firewall:** In-memory LRU cache re-injects stripped `reasoning_content` on Turn 2+ for thinking models (Qwen 3 / DeepSeek-R1), while a strict one-way `</think>` gate guarantees inline tool extraction never scans inside `<think>...</think>` or unclosed `<think>` blocks.
 - **Streaming `tool_calls[].index` Re-Indexer & Stream Abort Guard:** Re-indexes parallel streaming tool-call deltas sequentially (`0, 1, 2...`) to fix Ollama's duplicate `index: 0` overwrite bug, and cleanly terminates streams if upstream drops before `[DONE]`.
 - **KV-Cache Stability & Prefix Cache-Diff in Web Inspector:** Deterministic JSON key sorting for tool schemas + live `KV: HIT` / `KV: MISS` badges and diff banners in `/_callbrace/ui` and `--trace` (`X-CallBrace-Prefix-Cache`).
-- **Loop Circuit Breaker (`--loop-guard 3`):** Automatically detects and halts N identical consecutive `(tool_name, args)` calls with clear stop guidance (`X-CallBrace-Loop-Detected: true` and red `LOOP` badge in Web Inspector; pass `--loop-guard 0` to disable).
+- **Loop Circuit Breaker (`--loop-guard 5`):** Automatically detects and halts N identical consecutive `(tool_name, args)` calls with clear stop guidance (`X-CallBrace-Loop-Detected: true` and red `LOOP` badge in Web Inspector; pass `--loop-guard 0` to disable).
 - **MCP Schema Diet (`--compact-tools`):** Compresses verbose multi-line MCP tool and parameter descriptions to shrink verbose MCP tool schemas while keeping parameter names, types, and `required` fields untouched.
 - **Hardened Schema & Argument Guards:** Strips `maxLength > 2000` (fixes `llama.cpp` GBNF crashes), strips `strict: true` by default (`--no-strip-strict` to keep), forces `parallel_tool_calls: false` on forced single-function `tool_choice`, handles duplicate `</parameter>` XML tags, unquotes double-quoted `enum`/`const` strings, drops fail-closed `null` tool names, guards truncated `finish_reason == "length"` calls, and adds fuzzy `did you mean '...'?` validation hints.
 
@@ -161,7 +168,7 @@ pip install -e .
 Or run in Docker (prebuilt GHCR image or local `docker-compose.yml` with Open WebUI):
 
 ```bash
-docker run --rm -p 8787:8787 ghcr.io/gorbenborgen-maker/callbrace:latest serve --host 0.0.0.0 --upstream http://host.docker.internal:11434 --smart-stream
+docker run --rm -p 127.0.0.1:8787:8787 ghcr.io/gorbenborgen-maker/callbrace:latest serve --host 0.0.0.0 --upstream http://host.docker.internal:11434 --smart-stream
 
 # Or start CallBrace + Open WebUI together:
 docker compose up -d
@@ -219,7 +226,7 @@ keep_alive = "15m"
 [repairs]
 smart_stream = true
 compact_tools = false                 # set true for MCP Schema Diet (-30-60% prompt tokens)
-loop_guard_max = 3                    # halt identical consecutive tool-call loops (0 disables)
+loop_guard_max = 5                    # halt identical consecutive tool-call loops (0 disables)
 max_tool_result_chars = 16000         # KV-safe deterministic 70/30 head+tail tool_result trim
 max_tools = 0                         # optional BM25 top-K tool pruning for 50-100+ MCP toolboxes
 
@@ -442,4 +449,4 @@ See [`CHANGELOG.md`](https://github.com/gorbenborgen-maker/callbrace/blob/main/C
 python -m unittest discover -s tests -v
 ```
 
-All stdlib `unittest` regression tests run in under 0.5s with zero network calls.
+All stdlib `unittest` regression tests run in a few seconds with zero network calls.

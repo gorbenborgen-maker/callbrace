@@ -9,6 +9,7 @@ import json
 import time
 import uuid
 from typing import Any
+from urllib.parse import urlparse
 
 
 _CLOUD_HOST_HINTS = (
@@ -40,16 +41,23 @@ def detect_backend_profile(
 
     name_l = (backend_name or "").strip().lower()
     url_l = (upstream_url or "").strip().lower()
+    port: int | None = None
+    if url_l:
+        try:
+            port = urlparse(url_l).port
+        except ValueError:
+            port = None
 
-    if any(h in url_l for h in _CLOUD_HOST_HINTS):
+    host_l = (urlparse(url_l).hostname or "").lower() if "://" in url_l else ""
+    if host_l and any(host_l == h or host_l.endswith("." + h) for h in _CLOUD_HOST_HINTS):
         return "cloud"
-    if "ollama" in name_l or ":11434" in url_l:
+    if "ollama" in name_l or port == 11434:
         return "ollama"
-    if "lmstudio" in name_l or "lm-studio" in name_l or ":1234" in url_l:
+    if "lmstudio" in name_l or "lm-studio" in name_l or port == 1234:
         return "lmstudio"
-    if "llamacpp" in name_l or "llama.cpp" in name_l or "llama-server" in name_l or ":8080" in url_l:
+    if "llamacpp" in name_l or "llama.cpp" in name_l or "llama-server" in name_l or port == 8080:
         return "llamacpp"
-    if "vllm" in name_l or "sglang" in name_l or ":8000" in url_l:
+    if "vllm" in name_l or "sglang" in name_l or port == 8000:
         return "vllm"
     if any(k in name_l for k in ("openai", "cloud", "openrouter", "anthropic", "groq")):
         return "cloud"
@@ -89,7 +97,17 @@ def apply_harmony_gbnf_bypass(
         )
         msgs = payload.get("messages")
         if isinstance(msgs, list):
-            msgs.insert(0, {"role": "system", "content": hint})
+            if msgs and isinstance(msgs[0], dict) and msgs[0].get("role") == "system" and isinstance(msgs[0].get("content"), str):
+                msgs[0] = dict(msgs[0])
+                msgs[0]["content"] = (msgs[0]["content"].rstrip() + "\n\n" + hint).strip()
+            elif msgs and isinstance(msgs[0], dict) and msgs[0].get("role") == "system" and isinstance(msgs[0].get("content"), list):
+                msgs[0] = dict(msgs[0])
+                msgs[0]["content"] = list(msgs[0]["content"]) + [{"type": "text", "text": "\n\n" + hint}]
+            elif msgs and isinstance(msgs[0], dict) and msgs[0].get("role") == "system" and msgs[0].get("content") is None:
+                msgs[0] = dict(msgs[0])
+                msgs[0]["content"] = hint
+            else:
+                msgs.insert(0, {"role": "system", "content": hint})
     return ["compat_harmony_gbnf_bypass"]
 
 
@@ -136,7 +154,7 @@ def translate_thinking_params(
         elif ttype in ("enabled", "adaptive"):
             enable_thinking = True
             bt = thinking.get("budget_tokens")
-            if effort_level is None and isinstance(bt, int) and bt > 0:
+            if effort_level is None and isinstance(bt, int) and not isinstance(bt, bool) and bt > 0:
                 if bt >= 8192:
                     effort_level = "high"
                 elif bt >= 2048:
@@ -285,7 +303,7 @@ def _safe_int_nonneg(val: Any) -> int:
     try:
         n = int(val)
         return n if n > 0 else 0
-    except (ValueError, TypeError):
+    except (ValueError, TypeError, OverflowError):
         return 0
 
 
@@ -300,7 +318,7 @@ def _has_non_data_uri_image(payload: dict[str, Any]) -> bool:
             if isinstance(part, dict) and part.get("type") == "image_url":
                 img = part.get("image_url")
                 img_url = img.get("url") if isinstance(img, dict) else img
-                if isinstance(img_url, str) and img_url.strip() and not img_url.strip().startswith("data:"):
+                if isinstance(img_url, str) and img_url.strip() and not img_url.strip().lower().startswith("data:"):
                     return True
     return False
 
@@ -323,7 +341,8 @@ def should_use_ollama_native_chat(
         return True
     if keep_alive is not None and str(keep_alive).strip() != "":
         return True
-    if payload.get("num_ctx") or payload.get("keep_alive") is not None:
+    p_ka = payload.get("keep_alive")
+    if _safe_int_nonneg(payload.get("num_ctx")) > 0 or (p_ka is not None and str(p_ka).strip() != ""):
         return True
     opts = payload.get("options")
     if isinstance(opts, dict) and ("num_ctx" in opts or len(opts) > 0):
@@ -334,8 +353,12 @@ def should_use_ollama_native_chat(
 def _extract_data_uri_base64(url: str) -> str | None:
     if not isinstance(url, str):
         return None
-    if url.startswith("data:") and ";base64," in url:
-        return url.split(";base64,", 1)[1]
+    s = url.strip()
+    low = s.lower()
+    if low.startswith("data:"):
+        idx = low.find(";base64,")
+        if idx != -1:
+            return s[idx + len(";base64,") :]
     return None
 
 
@@ -373,8 +396,13 @@ def openai_chat_to_ollama_native(
             m["content"] = "\n".join(text_parts)
         elif isinstance(content, str):
             m["content"] = content
-        else:
+        elif content is None:
             m["content"] = ""
+        else:
+            try:
+                m["content"] = json.dumps(content, ensure_ascii=False)
+            except (TypeError, ValueError):
+                m["content"] = str(content)
 
         if images:
             m["images"] = images
@@ -457,11 +485,23 @@ def openai_chat_to_ollama_native(
     if eff_keep_alive is not None and str(eff_keep_alive).strip() != "":
         native["keep_alive"] = eff_keep_alive
 
-    if isinstance(payload.get("tools"), list) and payload["tools"]:
+    tc_val = payload.get("tool_choice")
+    tc_is_none = (
+        (isinstance(tc_val, str) and tc_val.strip().lower() == "none")
+        or (isinstance(tc_val, dict) and str(tc_val.get("type") or "").strip().lower() == "none")
+    )
+    if isinstance(payload.get("tools"), list) and payload["tools"] and not tc_is_none:
         native["tools"] = payload["tools"]
 
     if "think" in payload:
-        native["think"] = payload["think"]
+        think_val = payload["think"]
+        re_effort = payload.get("reasoning_effort")
+        if think_val is True and isinstance(re_effort, str) and re_effort.strip().lower() in ("low", "medium", "high"):
+            native["think"] = re_effort.strip().lower()
+        else:
+            native["think"] = think_val
+    elif isinstance(payload.get("reasoning_effort"), str) and payload["reasoning_effort"].strip().lower() in ("low", "medium", "high"):
+        native["think"] = payload["reasoning_effort"].strip().lower()
 
     rf = payload.get("response_format")
     if isinstance(rf, dict):
@@ -525,8 +565,8 @@ def ollama_native_to_openai_chat(
     else:
         finish_reason = "stop"
 
-    prompt_tokens = int(ollama_resp.get("prompt_eval_count") or 0)
-    completion_tokens = int(ollama_resp.get("eval_count") or 0)
+    prompt_tokens = _safe_int_nonneg(ollama_resp.get("prompt_eval_count"))
+    completion_tokens = _safe_int_nonneg(ollama_resp.get("eval_count"))
 
     return {
         "id": f"chatcmpl-{uuid.uuid4().hex[:16]}",
@@ -582,3 +622,22 @@ def strip_thinking_fields(payload: dict[str, Any]) -> dict[str, Any]:
         else:
             cleaned.pop("chat_template_kwargs", None)
     return cleaned
+
+
+_BETA_COMPACTION_KEYS = (
+    "context_management",
+    "compaction",
+    "anthropic_beta",
+    "betas",
+    "container",
+)
+
+
+def strip_beta_compaction_fields(payload: dict[str, Any]) -> list[str]:
+    """Strip unsupported Anthropic/OpenAI beta & compaction keys from chat payloads."""
+    stripped: list[str] = []
+    for k in _BETA_COMPACTION_KEYS:
+        if k in payload:
+            payload.pop(k, None)
+            stripped.append(k)
+    return ["compat_strip_beta_compaction"] if stripped else []

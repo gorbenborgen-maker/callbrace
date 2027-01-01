@@ -168,7 +168,7 @@ class TestResponseRepair(unittest.TestCase):
                 }
             ],
         }
-        repaired, rules, errs = repair_chat_response(resp, SAMPLE_TOOLS)
+        repaired, rules, errs = repair_chat_response(resp, SAMPLE_TOOLS, extract_bare_json=True)
         self.assertEqual(errs, [])
         tcs = repaired["choices"][0]["message"]["tool_calls"]
         self.assertEqual(len(tcs), 2)
@@ -193,7 +193,7 @@ class TestResponseRepair(unittest.TestCase):
                 }
             ],
         }
-        repaired, rules, errs = repair_chat_response(resp, SAMPLE_TOOLS)
+        repaired, rules, errs = repair_chat_response(resp, SAMPLE_TOOLS, extract_bare_json=True)
         self.assertEqual(errs, [])
         tcs = repaired["choices"][0]["message"]["tool_calls"]
         self.assertEqual(len(tcs), 2)
@@ -213,7 +213,7 @@ class TestResponseRepair(unittest.TestCase):
                 }
             ],
         }
-        repaired, rules, errs = repair_chat_response(resp, SAMPLE_TOOLS)
+        repaired, rules, errs = repair_chat_response(resp, SAMPLE_TOOLS, extract_bare_json=True)
         self.assertEqual(errs, [])
         tc = repaired["choices"][0]["message"]["tool_calls"][0]
         self.assertEqual(tc["function"]["name"], "read_file")

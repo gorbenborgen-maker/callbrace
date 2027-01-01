@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
+import os
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -14,7 +16,7 @@ from rich.console import Console
 from rich.table import Table
 
 from ..config import ProxyConfig
-from ..proxy import create_app
+from ..proxy import create_app, ssrf_connect_guard
 from ..response_repair import _index_tools, _validate_arguments
 from .cases import BenchCase, get_bench_cases
 
@@ -40,7 +42,10 @@ def _parse_sse_to_completion(raw_text: str) -> dict[str, Any]:
     content_parts: list[str] = []
     reasoning_parts: list[str] = []
     tool_calls_by_idx: dict[int, dict[str, Any]] = {}
+    id_to_slot: dict[str, int] = {}
+    last_implicit_idx = -1
     finish_reason: str | None = None
+    last_usage: dict[str, Any] | None = None
 
     for line in raw_text.splitlines():
         line = line.strip()
@@ -53,23 +58,54 @@ def _parse_sse_to_completion(raw_text: str) -> dict[str, Any]:
             chunk = json.loads(data_str)
         except json.JSONDecodeError:
             return {"_sse_parse_error": f"Invalid SSE JSON chunk: {data_str[:100]}"}
+        if not isinstance(chunk, dict):
+            continue
+        if "error" in chunk and chunk["error"]:
+            err_val = chunk["error"]
+            err_msg = err_val.get("message", str(err_val)) if isinstance(err_val, dict) else str(err_val)
+            return {"_sse_parse_error": f"SSE error chunk: {err_msg[:160]}"}
+        if isinstance(chunk.get("usage"), dict):
+            last_usage = chunk["usage"]
 
         choices = chunk.get("choices") or []
-        if not choices:
+        if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
             continue
         ch = choices[0]
         if ch.get("finish_reason"):
             finish_reason = ch["finish_reason"]
-        delta = ch.get("delta") or {}
+        delta = ch.get("delta")
+        if not isinstance(delta, dict):
+            continue
         if isinstance(delta.get("content"), str):
             content_parts.append(delta["content"])
         if isinstance(delta.get("reasoning"), str):
             reasoning_parts.append(delta["reasoning"])
-        elif isinstance(delta.get("reasoning_content"), str):
+        if isinstance(delta.get("reasoning_content"), str) and delta["reasoning_content"] != delta.get("reasoning"):
             reasoning_parts.append(delta["reasoning_content"])
         if isinstance(delta.get("tool_calls"), list):
             for tc_delta in delta["tool_calls"]:
-                idx = int(tc_delta.get("index", 0))
+                if not isinstance(tc_delta, dict):
+                    continue
+                tc_id = tc_delta.get("id") if isinstance(tc_delta.get("id"), str) and tc_delta.get("id") else ""
+                raw_idx = tc_delta.get("index")
+                if raw_idx is None:
+                    if tc_id and tc_id in id_to_slot:
+                        idx = id_to_slot[tc_id]
+                    elif tc_id:
+                        idx = (max(tool_calls_by_idx) + 1) if tool_calls_by_idx else 0
+                        id_to_slot[tc_id] = idx
+                        last_implicit_idx = idx
+                    else:
+                        idx = last_implicit_idx if last_implicit_idx >= 0 else 0
+                elif isinstance(raw_idx, bool):
+                    idx = 0
+                else:
+                    try:
+                        idx = int(raw_idx)
+                    except (TypeError, ValueError):
+                        idx = 0
+                if tc_id and tc_id not in id_to_slot:
+                    id_to_slot[tc_id] = idx
                 entry = tool_calls_by_idx.setdefault(
                     idx,
                     {
@@ -78,15 +114,16 @@ def _parse_sse_to_completion(raw_text: str) -> dict[str, Any]:
                         "function": {"name": "", "arguments": ""},
                     },
                 )
-                if tc_delta.get("id"):
+                if isinstance(tc_delta.get("id"), str) and tc_delta["id"]:
                     entry["id"] = tc_delta["id"]
-                if tc_delta.get("type"):
+                if isinstance(tc_delta.get("type"), str) and tc_delta["type"]:
                     entry["type"] = tc_delta["type"]
-                fn = tc_delta.get("function") or {}
-                if fn.get("name"):
-                    entry["function"]["name"] += fn["name"]
-                if fn.get("arguments"):
-                    entry["function"]["arguments"] += fn["arguments"]
+                fn = tc_delta.get("function")
+                if isinstance(fn, dict):
+                    if isinstance(fn.get("name"), str) and fn["name"]:
+                        entry["function"]["name"] += fn["name"]
+                    if isinstance(fn.get("arguments"), str) and fn["arguments"]:
+                        entry["function"]["arguments"] += fn["arguments"]
 
     ordered_calls = [tool_calls_by_idx[i] for i in sorted(tool_calls_by_idx)]
     msg: dict[str, Any] = {
@@ -96,7 +133,7 @@ def _parse_sse_to_completion(raw_text: str) -> dict[str, Any]:
     }
     if reasoning_parts:
         msg["reasoning"] = "".join(reasoning_parts)
-    return {
+    result: dict[str, Any] = {
         "choices": [
             {
                 "index": 0,
@@ -105,6 +142,9 @@ def _parse_sse_to_completion(raw_text: str) -> dict[str, Any]:
             }
         ]
     }
+    if last_usage is not None:
+        result["usage"] = last_usage
+    return result
 
 
 def evaluate_response(case: BenchCase, http_status: int, body: dict[str, Any]) -> tuple[bool, str]:
@@ -114,6 +154,9 @@ def evaluate_response(case: BenchCase, http_status: int, body: dict[str, Any]) -
         msg = err.get("message", str(body)) if isinstance(err, dict) else str(body)
         return False, f"HTTP {http_status}: {str(msg)[:160]}"
 
+    if not isinstance(body, dict):
+        return False, f"Expected JSON object body, got {type(body).__name__}"
+
     if "_sse_parse_error" in body:
         return False, body["_sse_parse_error"]
 
@@ -121,7 +164,16 @@ def evaluate_response(case: BenchCase, http_status: int, body: dict[str, Any]) -
     if not isinstance(choices, list) or not choices:
         return False, "Missing choices[]"
 
-    message = choices[0].get("message") if isinstance(choices[0], dict) else None
+    first_choice = choices[0] if isinstance(choices[0], dict) else None
+    if first_choice is None:
+        return False, "Missing choices[0]"
+
+    if first_choice.get("finish_reason") == "length":
+        return False, "Response truncated (finish_reason='length')"
+    if first_choice.get("finish_reason") == "content_filter":
+        return False, "Response blocked by content filter (finish_reason='content_filter')"
+
+    message = first_choice.get("message")
     if not isinstance(message, dict):
         return False, "Missing choices[0].message"
 
@@ -130,8 +182,18 @@ def evaluate_response(case: BenchCase, http_status: int, body: dict[str, Any]) -
     # Negative case: must NOT call tools
     if not case.expected_tools:
         if tool_calls:
-            return False, f"Expected no tool calls, got {len(tool_calls)}"
-        if not (message.get("content") or "").strip():
+            tc_count = len(tool_calls) if isinstance(tool_calls, list) else 1
+            return False, f"Expected no tool calls, got {tc_count}"
+        raw_content = message.get("content")
+        if isinstance(raw_content, list):
+            text_content = " ".join(
+                p.get("text", "") for p in raw_content if isinstance(p, dict) and isinstance(p.get("text"), str)
+            )
+        elif isinstance(raw_content, str):
+            text_content = raw_content
+        else:
+            text_content = ""
+        if not text_content.strip():
             return False, "Empty text response on non-tool question"
         return True, ""
 
@@ -140,7 +202,7 @@ def evaluate_response(case: BenchCase, http_status: int, body: dict[str, Any]) -
 
     known_tools = _index_tools(case.tools)
     called_names: list[str] = []
-    parsed_by_name: dict[str, dict[str, Any]] = {}
+    parsed_by_name: dict[str, list[dict[str, Any]]] = {}
 
     for tc in tool_calls:
         if not isinstance(tc, dict):
@@ -161,25 +223,60 @@ def evaluate_response(case: BenchCase, http_status: int, body: dict[str, Any]) -
         if not isinstance(parsed, dict):
             return False, f"Arguments for '{name}' must decode to JSON object"
 
+        if known_tools and name not in known_tools:
+            return False, f"Unknown tool '{name}' not in declared tools {sorted(known_tools)}"
         if name in known_tools:
             val_errs = _validate_arguments(name, parsed, known_tools[name])
             if val_errs:
                 return False, val_errs[0]
 
         called_names.append(name)
-        parsed_by_name[name] = parsed
+        parsed_by_name.setdefault(name, []).append(parsed)
 
+    expected_counts: dict[str, int] = {}
     for exp_tool in case.expected_tools:
-        if exp_tool not in called_names:
-            return False, f"Expected tool '{exp_tool}', got {called_names}"
-        args = parsed_by_name[exp_tool]
-        for req_arg in case.required_args.get(exp_tool, []):
-            if req_arg not in args or args[req_arg] is None:
-                return False, f"Missing expected arg '{req_arg}' for '{exp_tool}'"
-        for arg_key, needle in case.arg_substrings.get(exp_tool, {}).items():
-            actual_val = str(args.get(arg_key, ""))
-            if needle.lower() not in actual_val.lower():
-                return False, f"Arg '{arg_key}' expected substring '{needle}', got {actual_val[:60]!r}"
+        expected_counts[exp_tool] = expected_counts.get(exp_tool, 0) + 1
+
+    for exp_tool, min_count in expected_counts.items():
+        actual_calls = parsed_by_name.get(exp_tool, [])
+        if len(actual_calls) < min_count:
+            if min_count == 1:
+                return False, f"Expected tool '{exp_tool}', got {called_names}"
+            return False, f"Expected at least {min_count} calls to '{exp_tool}', got {len(actual_calls)}"
+        req_args = case.required_args.get(exp_tool, [])
+        sub_checks = case.arg_substrings.get(exp_tool, {})
+        for args in actual_calls:
+            for req_arg in req_args:
+                if req_arg not in args or args[req_arg] is None:
+                    return False, f"Missing expected arg '{req_arg}' for '{exp_tool}'"
+        if sub_checks:
+            str_checks = {k: v for k, v in sub_checks.items() if isinstance(v, str)}
+            list_checks = {k: v for k, v in sub_checks.items() if isinstance(v, list)}
+            if str_checks:
+                matched_any = any(
+                    all(needle.lower() in str(args.get(arg_key, "")).lower() for arg_key, needle in str_checks.items())
+                    for args in actual_calls
+                )
+                if not matched_any:
+                    first_args = actual_calls[0]
+                    for arg_key, needle in str_checks.items():
+                        actual_val = str(first_args.get(arg_key, ""))
+                        if needle.lower() not in actual_val.lower():
+                            return False, f"Arg '{arg_key}' expected substring '{needle}', got {actual_val[:60]!r}"
+            for arg_key, needles in list_checks.items():
+                matched_indices: set[int] = set()
+                for needle in needles:
+                    hits = [
+                        idx for idx, args in enumerate(actual_calls)
+                        if needle.lower() in str(args.get(arg_key, "")).lower()
+                    ]
+                    if not hits:
+                        got_vals = [str(args.get(arg_key, ""))[:40] for args in actual_calls]
+                        return False, f"Arg '{arg_key}' expected substring '{needle}' across calls, got {got_vals!r}"
+                    matched_indices.update(hits)
+                if len(matched_indices) < len(needles):
+                    got_vals = [str(args.get(arg_key, ""))[:40] for args in actual_calls]
+                    return False, f"Arg '{arg_key}' expected distinct calls matching {needles!r}, got {got_vals!r}"
 
     return True, ""
 
@@ -243,7 +340,7 @@ async def _run_single_case(
         else:
             msg = {}
         usage = body.get("usage")
-        if isinstance(usage, dict) and isinstance(usage.get("completion_tokens"), int):
+        if isinstance(usage, dict) and isinstance(usage.get("completion_tokens"), int) and not isinstance(usage.get("completion_tokens"), bool):
             completion_tokens = usage["completion_tokens"]
 
         if not passed:
@@ -280,6 +377,12 @@ async def _run_single_case(
     )
 
 
+def _md_code_cell(val: Any) -> str:
+    s = str(val if val is not None else "").replace("\r", " ").replace("\n", " ").replace("|", "\\|")
+    s = s.replace("`", "'")
+    return s
+
+
 def _write_checkpoint(output_dir: Path, all_results: dict[str, Any]) -> tuple[Path, Path, Path]:
     output_dir.mkdir(parents=True, exist_ok=True)
     json_path = output_dir / "bench_results.json"
@@ -293,32 +396,38 @@ def _write_checkpoint(output_dir: Path, all_results: dict[str, Any]) -> tuple[Pa
     fail_lines = ["# CallBrace Failure Diagnostic Log\n"]
 
     for model, mdata in all_results["models"].items():
+        safe_model = _md_code_cell(model)
         d_str = f"{mdata['direct_pass']}/{mdata['total']} ({mdata['direct_pct']}%)"
         p_str = f"{mdata['callbrace_pass']}/{mdata['total']} ({mdata['callbrace_pct']}%)"
         sign = "+" if mdata["delta_pct"] >= 0 else ""
         delta_str = f"{sign}{mdata['delta_pct']}%"
-        md_lines.append(f"| `{model}` | {d_str} | {p_str} | **{delta_str}** |")
+        md_lines.append(f"| `{safe_model}` | {d_str} | {p_str} | **{delta_str}** |")
 
         cb_fails = [c for c in mdata.get("callbrace_cases", []) if not c.get("passed")]
         if cb_fails:
-            fail_lines.append(f"## `{model}` — {len(cb_fails)} fail(s) ({p_str})\n")
+            fail_lines.append(f"## `{safe_model}` — {len(cb_fails)} fail(s) ({p_str})\n")
             for c in cb_fails:
-                rules_s = ", ".join(c.get("rules_applied") or []) or "none"
+                rules_s = _md_code_cell(", ".join(c.get("rules_applied") or []) or "none")
                 tok_s = c.get("completion_tokens")
                 fail_lines.append(
-                    f"- **`{c['case_id']}`** | HTTP `{c.get('http_status')}` | "
-                    f"finish=`{c.get('finish_reason') or '?'}` | tokens=`{tok_s}` | rules=`{rules_s}`\n"
-                    f"  - Error: `{c.get('error')}`"
+                    f"- **`{_md_code_cell(c['case_id'])}`** | HTTP `{c.get('http_status')}` | "
+                    f"finish=`{_md_code_cell(c.get('finish_reason') or '?')}` | tokens=`{tok_s}` | rules=`{rules_s}`\n"
+                    f"  - Error: `{_md_code_cell(c.get('error'))}`"
                 )
                 if c.get("reasoning_preview"):
-                    fail_lines.append(f"  - Reasoning: `{c['reasoning_preview']}`")
+                    fail_lines.append(f"  - Reasoning: `{_md_code_cell(c['reasoning_preview'])}`")
                 if c.get("raw_preview"):
-                    fail_lines.append(f"  - Raw: `{c['raw_preview']}`")
+                    fail_lines.append(f"  - Raw: `{_md_code_cell(c['raw_preview'])}`")
             fail_lines.append("")
 
-    json_path.write_text(json.dumps(all_results, indent=2, ensure_ascii=False), encoding="utf-8")
-    md_path.write_text("\n".join(md_lines) + "\n", encoding="utf-8")
-    fail_path.write_text("\n".join(fail_lines) + "\n", encoding="utf-8")
+    for target_path, content in (
+        (json_path, json.dumps(all_results, indent=2, ensure_ascii=False)),
+        (md_path, "\n".join(md_lines) + "\n"),
+        (fail_path, "\n".join(fail_lines) + "\n"),
+    ):
+        tmp_path = target_path.with_suffix(target_path.suffix + ".tmp")
+        tmp_path.write_text(content, encoding="utf-8")
+        os.replace(tmp_path, target_path)
     return json_path, md_path, fail_path
 
 
@@ -342,7 +451,15 @@ async def run_benchmark(
     if categories:
         allowed = set(categories)
         cases = [c for c in cases if c.category in allowed]
+    if not math.isfinite(timeout) or timeout <= 0:
+        raise ValueError(f"Invalid benchmark timeout={timeout!r}: must be a finite number > 0")
+    if not math.isfinite(temperature) or temperature < 0:
+        raise ValueError(f"Invalid benchmark temperature={temperature!r}: must be a finite number >= 0")
+    if max_tokens is not None and max_tokens < 1:
+        raise ValueError(f"Invalid benchmark max_tokens={max_tokens!r}: must be >= 1 or None")
     if limit is not None:
+        if limit < 1:
+            raise ValueError(f"Invalid benchmark limit={limit!r}: must be >= 1")
         cases = cases[:limit]
 
     cfg = ProxyConfig(upstream_url=upstream_url, timeout=timeout, api_key=api_key, log_repairs=False)
@@ -355,9 +472,12 @@ async def run_benchmark(
     all_results: dict[str, Any] = {
         "upstream": cfg.normalized_upstream,
         "suite": suite,
+        "categories": sorted(set(categories)) if categories else None,
         "total_cases": len(cases),
         "temperature": temperature,
         "max_tokens": max_tokens,
+        "timeout": timeout,
+        "limit": limit,
         "models": {},
     }
 
@@ -366,8 +486,34 @@ async def run_benchmark(
         if existing_json.exists():
             try:
                 loaded = json.loads(existing_json.read_text(encoding="utf-8"))
-                if isinstance(loaded.get("models"), dict):
-                    all_results["models"].update(loaded["models"])
+                meta_match = (
+                    loaded.get("upstream") == all_results["upstream"]
+                    and loaded.get("suite") == all_results["suite"]
+                    and loaded.get("categories") == all_results["categories"]
+                    and loaded.get("total_cases") == all_results["total_cases"]
+                    and loaded.get("temperature") == all_results["temperature"]
+                    and loaded.get("max_tokens") == all_results["max_tokens"]
+                    and loaded.get("timeout") == all_results["timeout"]
+                    and loaded.get("limit") == all_results["limit"]
+                )
+                if not meta_match:
+                    console.print(
+                        f"[yellow]Ignoring stale checkpoint {existing_json}[/yellow] "
+                        "(upstream/suite/total_cases/max_tokens mismatch)."
+                    )
+                elif isinstance(loaded.get("models"), dict):
+                    valid_models: dict[str, Any] = {}
+                    for m_name, m_data in loaded["models"].items():
+                        if (
+                            isinstance(m_name, str)
+                            and isinstance(m_data, dict)
+                            and isinstance(m_data.get("direct"), dict)
+                            and isinstance(m_data.get("callbrace"), dict)
+                            and isinstance(m_data["direct"].get("cases"), list)
+                            and isinstance(m_data["callbrace"].get("cases"), list)
+                        ):
+                            valid_models[m_name] = m_data
+                    all_results["models"].update(valid_models)
                     console.print(
                         f"[yellow]Resuming from {existing_json}[/yellow]: "
                         f"skipping {len(all_results['models'])} completed model(s)."
@@ -377,10 +523,14 @@ async def run_benchmark(
 
     async with app.router.lifespan_context(app):
         async with httpx.AsyncClient(
-            base_url=cfg.normalized_upstream, timeout=httpx.Timeout(timeout), headers=headers
+            base_url=cfg.normalized_upstream,
+            timeout=httpx.Timeout(timeout),
+            headers=headers,
+            follow_redirects=False,
+            event_hooks={"request": [ssrf_connect_guard]},
         ) as direct_client, httpx.AsyncClient(
             transport=httpx.ASGITransport(app=app),
-            base_url="http://callbrace.local",
+            base_url="http://127.0.0.1:8787",
             timeout=httpx.Timeout(timeout),
             headers=headers,
         ) as proxy_client:

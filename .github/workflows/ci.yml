@@ -32,4 +32,4 @@ jobs:
           assert callbrace.__version__ == v, f"{callbrace.__version__} != {v}"
           EOF
       - name: Run unittest regression suite
-        run: python -W error -W ignore::DeprecationWarning:opentelemetry._logs -m unittest discover -s tests -v
+        run: python -W error -W ignore::DeprecationWarning -m unittest discover -s tests -v

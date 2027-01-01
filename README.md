@@ -3,13 +3,13 @@
 [![PyPI version](https://img.shields.io/pypi/v/callbrace.svg)](https://pypi.org/project/callbrace/)
 [![Python 3.10+](https://img.shields.io/pypi/pyversions/callbrace.svg)](https://pypi.org/project/callbrace/)
 [![CI Tests](https://github.com/gorbenborgen-maker/callbrace/actions/workflows/ci.yml/badge.svg)](https://github.com/gorbenborgen-maker/callbrace/actions/workflows/ci.yml)
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](https://github.com/gorbenborgen-maker/callbrace/blob/main/LICENSE)
+[![License: Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](https://github.com/gorbenborgen-maker/callbrace/blob/main/LICENSE)
 
 **Drop-in OpenAI / Anthropic / Responses repair proxy and multi-backend router for local LLM tool calling, MCP schemas, and Structured Outputs.**
 
 Sit CallBrace between your coding agent or chat client (tested live with **OpenCode Desktop**, **Continue** in VS Code Agent mode, **Open WebUI**, and **Kilo Code** in VS Code; protocol adapters included for `/v1/responses` and `/v1/messages`) and your local inference servers (tested live with **Ollama**, **`llama-server`**, and **LM Studio**; compatible with any OpenAI-style backend) to catch and repair the protocol bugs that make local agents crash, return HTTP 400/500, loop endlessly, lose KV prefix cache, or leak tool calls as raw text.
 
-100% local, zero telemetry, zero external LLM calls, zero heavy dependencies (no LiteLLM), MIT licensed.
+100% local, zero telemetry, zero external LLM calls, zero heavy dependencies (no LiteLLM), Apache 2.0 licensed.
 
 ```bash
 pip install callbrace

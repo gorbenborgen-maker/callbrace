@@ -451,3 +451,39 @@ python -W error -m unittest discover -s tests -v
 ```
 
 All **334** stdlib `unittest` regression tests run in under 2 seconds with zero network calls and zero warnings.
+
+## Part of the Local-First AI Agent Stack
+
+Built and maintained by **[gorbenborgen-maker](https://github.com/gorbenborgen-maker)** — all 7 tools are **Apache-2.0**, offline-first, zero-telemetry, and verified together in a single Python 3.10–3.13 environment with **zero dependency conflicts**.
+
+<p align="center">
+  <a href="https://github.com/gorbenborgen-maker">
+    <img src="https://raw.githubusercontent.com/gorbenborgen-maker/gorbenborgen-maker/main/stack-architecture.svg" alt="Local-First AI Agent Stack Architecture" width="100%">
+  </a>
+</p>
+
+### Why connect `callbrace` with the rest of the stack?
+
+- **Drop-in Bedrock + KV-cache chain (zero port collisions):** Put `converse-local` (`:8788`) and `prefixbrace` (`:8790`) in front of `CallBrace` (`:8787`) so local Ollama/llama.cpp models get AWS Bedrock Converse emulation, deterministic VCR cassettes, and real-time KV-cache drift auditing while `CallBrace` repairs malformed tool calls and kills infinite loops.
+- **Defense-in-depth for MCP agents:** `CallBrace` guards the **LLM boundary** (schema diet + tool-call repair + policy firewall), while `mcpbrace` sandboxes the **MCP server boundary** (tool allowlists, secret env scrubbing, schema lockfiles, `audit.jsonl`).
+- **Live visibility & safe model upgrades:** Watch context saturation and GPU VRAM in `ctxhud`, and verify local GGUF quantizations (`Q4` vs `Q8`/`FP16`) with `quantbrace` before routing production agent traffic through `CallBrace`.
+
+```bash
+# Install the entire stack in one clean venv (zero dependency conflicts)
+pip install callbrace converse-local prefixbrace ctxhud sigdiff mcpbrace quantbrace
+
+# Chain: Agent -> prefixbrace (:8790) -> converse-local (:8788) -> CallBrace (:8787) -> Ollama (:11434)
+callbrace serve --upstream http://127.0.0.1:11434 --port 8787
+converse-local serve --upstream http://127.0.0.1:8787/v1 --port 8788 --cassette-dir cassettes --cassette-mode record
+prefixbrace proxy --upstream http://127.0.0.1:8788 --port 8790 --provider bedrock --trace trace.jsonl
+```
+
+| Project | Latest | Port / Mode | Role in the Stack |
+| :--- | :---: | :---: | :--- |
+| **[CallBrace](https://github.com/gorbenborgen-maker/callbrace)** *(this repo)* | `v2.4.8` | `:8787` | OpenAI/Anthropic/Responses tool-call repair proxy, MCP schema diet & loop guard |
+| **[converse-local](https://github.com/gorbenborgen-maker/converse-local)** | `v0.3.6` | `:8788` | Local AWS Bedrock Converse / ConverseStream emulator, guardrails & VCR cassettes |
+| **[prefixbrace](https://github.com/gorbenborgen-maker/prefixbrace)** | `v0.3.0` | `:8790 / CLI` | Runtime & CI prompt/KV-cache drift auditor (`PP001`–`PP012`, SARIF/JUnit) |
+| **[ctxhud](https://github.com/gorbenborgen-maker/ctxhud)** | `v0.1.1` | `TUI / CLI` | Live terminal HUD, cache doctor, MCP bloat audit & HTML/SVG flamegraph |
+| **[mcpbrace](https://github.com/gorbenborgen-maker/mcpbrace)** | `v1.0.0` | `stdio / CLI` | Zero-dependency sandbox, schema lockfile & policy firewall for local MCP servers |
+| **[quantbrace](https://github.com/gorbenborgen-maker/quantbrace)** | `v1.0.0` | `CLI / CI` | Zero-dependency GGUF inspector & quantization-drift CI gate (JSON/tool/KL) |
+| **[sigdiff](https://github.com/gorbenborgen-maker/sigdiff)** | `v1.0.0` | `CLI / CI` | Zero-dependency statistical CI regression gate (Wilson CI, McNemar, Bootstrap, SPRT) |
